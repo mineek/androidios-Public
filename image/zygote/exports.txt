@@ -1,0 +1,4 @@
+{
+  global: fork; getsockname; _ZN7android4util13ExecuteBinaryERKNSt3__16vectorINS1_12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEENS6_IS8_EEEE;
+  local: *;
+};

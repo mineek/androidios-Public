@@ -1,0 +1,254 @@
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index 797175e..dc98f53 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -9,6 +9,7 @@
+ 
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
++#include "kk_linuxios.h"
+ #include "kk_physical_device.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -98,6 +99,12 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+    const VkImportMemoryHostPointerInfoEXT *host_info = vk_find_struct_const(
+       pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+ 
++   const struct kk_linuxios_import *lx = NULL;
++   vk_foreach_struct_const(sType, ext, pAllocateInfo->pNext) {
++      if (sType == KK_LINUXIOS_IMPORT)
++         lx = (const void *)ext;
++   }
++
+    uint64_t alignment = 4096;
+    os_get_page_size(&alignment);
+ 
+@@ -112,7 +119,23 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+    bool import_metal = metal_info && metal_info->handleType;
+    bool import_host = host_info && host_info->handleType;
+ 
+-   if (import_metal || import_host) {
++   if (lx) {
++      mem->bo = CALLOC_STRUCT(kk_bo);
++      if (!mem->bo) {
++         result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
++         goto fail_alloc;
++      }
++      mem->bo->mtl_handle = mtl_retain(lx->heap);
++      mem->bo->map = mtl_retain(lx->buffer);
++      mem->bo->size_B = mtl_heap_get_size(lx->heap);
++      mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
++      mem->bo->cpu = mtl_get_contents(mem->bo->map);
++      for (unsigned i = 0; i < ARRAY_SIZE(mem->lx_texture); i++) {
++         if (lx->texture[i])
++            mem->lx_texture[i] = mtl_retain(lx->texture[i]);
++      }
++      kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
++   } else if (import_metal || import_host) {
+       mem->bo = CALLOC_STRUCT(kk_bo);
+       if (!mem->bo) {
+          result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
+@@ -171,6 +194,11 @@ kk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
+    if (mem->map)
+       kk_bo_unmap(dev, mem->bo, mem->map, false);
+ 
++   for (unsigned i = 0; i < ARRAY_SIZE(mem->lx_texture); i++) {
++      if (mem->lx_texture[i])
++         mtl_release(mem->lx_texture[i]);
++   }
++
+    kk_destroy_bo(dev, mem->bo);
+ 
+    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.h b/src/kosmickrisp/vulkan/kk_device_memory.h
+index fee1d21..92b358e 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.h
++++ b/src/kosmickrisp/vulkan/kk_device_memory.h
+@@ -20,6 +20,7 @@ struct kk_device_memory {
+    struct vk_device_memory vk;
+    struct kk_bo *bo;
+    void *map;
++   mtl_texture *lx_texture[3]; /* see kk_linuxios.h */
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_device_memory, vk.base, VkDeviceMemory,
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index dd4ad75..dbf91fc 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -908,7 +908,12 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
+ 
+    plane->mem = mem;
+    plane->mem_offset_B = *offset_B;
+-   plane->mtl_handle = kk_image_plane_create_texture(plane, &plane->layout, 0u);
++   const unsigned index = plane - image->planes;
++   if (index < ARRAY_SIZE(mem->lx_texture) && mem->lx_texture[index])
++      plane->mtl_handle = mtl_retain(mem->lx_texture[index]);
++   else
++      plane->mtl_handle =
++         kk_image_plane_create_texture(plane, &plane->layout, 0u);
+    if (plane->mtl_handle == NULL)
+       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_linuxios.c b/src/kosmickrisp/vulkan/kk_linuxios.c
+index 0929e8a..613f80a 100644
+--- a/src/kosmickrisp/vulkan/kk_linuxios.c
++++ b/src/kosmickrisp/vulkan/kk_linuxios.c
+@@ -5,10 +5,15 @@
+ 
+ #include "vk_fence.h"
+ #include "vk_semaphore.h"
++#include "vk_sync_binary.h"
+ #include "vk_sync_dummy.h"
+ 
+ #include "kk_device.h"
+ #include "kk_image.h"
++#include "kk_linuxios.h"
++#include "kk_sync.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+ /* The MTLTexture behind a color image; valid as long as the image. */
+ PUBLIC void *kk_linuxios_texture(VkImage _image);
+@@ -43,3 +48,58 @@ kk_linuxios_signal(VkDevice _device, VkSemaphore _semaphore, VkFence _fence)
+    }
+    return result;
+ }
++
++/* Android's sync files, which live in the app's Linux kernel. A binary
++ * semaphore or fence is a point on an MTLSharedEvent. */
++static int (*lx_export_sync)(void *event, uint64_t value);
++static void *(*lx_import_sync)(int fd, uint64_t *value);
++
++PUBLIC void kk_linuxios_sync_files(int (*export_sync)(void *, uint64_t),
++                                   void *(*import_sync)(int, uint64_t *));
++PUBLIC void
++kk_linuxios_sync_files(int (*export_sync)(void *, uint64_t),
++                       void *(*import_sync)(int, uint64_t *))
++{
++   lx_export_sync = export_sync;
++   lx_import_sync = import_sync;
++}
++
++static VkResult
++lx_binary_import_sync_file(struct vk_device *device, struct vk_sync *sync,
++                           int fd)
++{
++   struct vk_sync_binary *binary =
++      container_of(sync, struct vk_sync_binary, sync);
++   struct kk_sync_timeline *timeline =
++      container_of(&binary->timeline, struct kk_sync_timeline, base);
++   uint64_t value = 0;
++   void *event = lx_import_sync ? lx_import_sync(fd, &value) : NULL;
++
++   if (!event)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   mtl_release(timeline->mtl_handle);
++   timeline->mtl_handle = event;
++   binary->next_point = value;
++   return VK_SUCCESS;
++}
++
++static VkResult
++lx_binary_export_sync_file(struct vk_device *device, struct vk_sync *sync,
++                           int *fd)
++{
++   struct vk_sync_binary *binary =
++      container_of(sync, struct vk_sync_binary, sync);
++   struct kk_sync_timeline *timeline =
++      container_of(&binary->timeline, struct kk_sync_timeline, base);
++
++   *fd = lx_export_sync ? lx_export_sync(timeline->mtl_handle, binary->next_point)
++                        : -2;
++   return *fd < -1 ? VK_ERROR_TOO_MANY_OBJECTS : VK_SUCCESS;
++}
++
++void
++kk_linuxios_sync_type(struct vk_sync_type *type)
++{
++   type->import_sync_file = lx_binary_import_sync_file;
++   type->export_sync_file = lx_binary_export_sync_file;
++}
+diff --git b/src/kosmickrisp/vulkan/kk_linuxios.h b/src/kosmickrisp/vulkan/kk_linuxios.h
+new file mode 100644
+index 0000000..2656af7
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_linuxios.h
+@@ -0,0 +1,29 @@
++/*
++ * What linuxios adds to the driver.
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_LINUXIOS_H
++#define KK_LINUXIOS_H 1
++
++#include "kk_private.h"
++
++#include "kosmickrisp/bridge/mtl_types.h"
++
++struct vk_sync_type;
++
++/* In VkMemoryAllocateInfo: the memory of a graphics buffer that Android's
++ * processes share. Images bound to it use its textures instead of making their
++ * own, since the layout of a texture depends on everything it is made with. */
++#define KK_LINUXIOS_IMPORT ((VkStructureType)0x4c580001)
++struct kk_linuxios_import {
++   VkStructureType sType;
++   const void *pNext;
++   mtl_heap *heap;
++   mtl_buffer *buffer;
++   mtl_texture *texture[3]; /* one for each plane; none for data */
++};
++
++void kk_linuxios_sync_type(struct vk_sync_type *type);
++
++#endif
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index d22e14b..dc8d589 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -11,6 +11,7 @@
+ #include "kk_entrypoints.h"
+ #include "kk_image.h"
+ #include "kk_instance.h"
++#include "kk_linuxios.h"
+ #include "kk_nir_lower_vbo.h"
+ #include "kk_sync.h"
+ #include "kk_wsi.h"
+@@ -1241,6 +1242,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
+ 
+    pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
++   kk_linuxios_sync_type(&pdev->sync_binary_type.sync);
+    unsigned st_idx = 0;
+    pdev->sync_types[st_idx++] = &kk_sync_type;
+    pdev->sync_types[st_idx++] = &pdev->sync_binary_type.sync;
+diff --git a/src/vulkan/runtime/vk_fence.c b/src/vulkan/runtime/vk_fence.c
+index 8e43ea0..baed4c5 100644
+--- a/src/vulkan/runtime/vk_fence.c
++++ b/src/vulkan/runtime/vk_fence.c
+@@ -405,8 +405,7 @@ vk_common_ImportFenceFdKHR(VkDevice _device,
+     *
+     * If the import fails, we leave the file descriptor open.
+     */
+-   if (fd != -1)
+-      close(fd);
++   /* linuxios: it belongs to the guest, and importing it closed it. */
+ 
+    if (temporary) {
+       vk_fence_reset_temporary(device, fence);
+diff --git a/src/vulkan/runtime/vk_semaphore.c b/src/vulkan/runtime/vk_semaphore.c
+index b1c5baa..2768361 100644
+--- a/src/vulkan/runtime/vk_semaphore.c
++++ b/src/vulkan/runtime/vk_semaphore.c
+@@ -619,8 +619,7 @@ vk_common_ImportSemaphoreFdKHR(VkDevice _device,
+     *
+     * If the import fails, we leave the file descriptor open.
+     */
+-   if (fd != -1)
+-      close(fd);
++   /* linuxios: it belongs to the guest, and importing it closed it. */
+ 
+    /* From a spec correctness point of view, we could probably replace the
+     * semaphore's temporary payload with the new vk_sync at the top.  However,

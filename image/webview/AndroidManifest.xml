@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.android.webview" android:versionCode="699813600" android:versionName="134.0.6998.136">
+    <uses-sdk android:minSdkVersion="36" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="WebView" android:hasCode="true" android:multiArch="true">
+        <!-- Android wants a name; that there is no such file only gets logged. -->
+        <meta-data android:name="com.android.webview.WebViewLibrary" android:value="libwebviewios.so" />
+    </application>
+</manifest>

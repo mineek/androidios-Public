@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Images with Google's apps only know Google's. -->
+<webviewproviders>
+    <webviewprovider description="WebView" packageName="com.android.webview" availableByDefault="true" />
+</webviewproviders>

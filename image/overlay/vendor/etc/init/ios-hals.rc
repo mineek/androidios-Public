@@ -1,0 +1,6 @@
+service ios-hals /system/bin/ios-hals
+    class early_hal
+    user system
+    group system readproc
+    capabilities SYS_NICE CHOWN
+    socket dnsproxyd stream 0660 root inet

@@ -1,0 +1,77 @@
+# The device: an iPhone or iPad running Android in an app.
+ro.product.vendor.brand=Apple
+ro.product.vendor.manufacturer=Apple
+ro.product.vendor.device=ios
+ro.product.vendor.model=iPhone
+ro.product.vendor.name=androidios
+ro.product.board=ios
+ro.board.platform=ios
+ro.hardware=ios
+ro.vendor.product.cpu.abilist=arm64-v8a
+ro.vendor.product.cpu.abilist32=
+ro.vendor.product.cpu.abilist64=arm64-v8a
+ro.product.cpu.abilist=arm64-v8a
+ro.product.cpu.abilist32=
+ro.product.cpu.abilist64=arm64-v8a
+ro.zygote=zygote64
+ro.vendor.api_level=202504
+ro.board.api_level=202504
+ro.board.first_api_level=202504
+ro.product.first_api_level=36
+ro.vndk.version=
+ro.vendor.build.security_patch=2025-12-05
+ro.crypto.state=unsupported
+ro.apex.updatable=false
+# No code is ever generated on the device: iOS does not run it.
+dalvik.vm.usejit=false
+dalvik.vm.usejitprofiles=false
+# The whole of Android shares one address space with the app.
+dalvik.vm.heapstartsize=8m
+dalvik.vm.heapgrowthlimit=192m
+dalvik.vm.heapsize=384m
+dalvik.vm.heaptargetutilization=0.75
+dalvik.vm.heapminfree=512k
+dalvik.vm.heapmaxfree=8m
+# Compiled with image/art. Debuggers need the original ART.
+dalvik.vm.boot-image=/system/framework/boot.art
+dalvik.vm.jdwp-provider=none
+ro.sf.lcd_density=460
+# All drawing goes by Vulkan to Metal; OpenGL ES by ANGLE on top of it.
+ro.hardware.vulkan=ios
+ro.hardware.egl=angle
+ro.opengles.version=196610
+ro.hwui.use_vulkan=true
+debug.hwui.renderer=skiavk
+debug.renderengine.backend=skiavkthreaded
+debug.renderengine.vulkan=true
+ro.surface_flinger.max_frame_buffer_acquired_buffers=3
+ro.surface_flinger.use_color_management=true
+# Every app would get its own mounts to hide the names of the others. What is in
+# their directories is protected by their users.
+persist.zygote.app_data_isolation=false
+# iOS has a lock screen already.
+ro.lockscreen.disable.default=true
+persist.sys.fuse.passthrough.enable=true
+# Without a JIT, apps are compiled completely when they are installed (and
+# translated and signed when they start, runtime/native/late.c).
+pm.dexopt.install=speed
+# (Of a system image that did not come with the app; see etc/ios/dexopt.sh.)
+pm.dexopt.first-boot=speed
+pm.dexopt.install-fast=speed
+pm.dexopt.install-bulk=speed
+pm.dexopt.install-bulk-secondary=speed
+pm.dexopt.install-bulk-downgraded=speed
+pm.dexopt.install-bulk-secondary-downgraded=speed
+pm.dexopt.boot-after-ota=speed
+pm.dexopt.boot-after-mainline-update=speed
+pm.dexopt.bg-dexopt=speed
+pm.dexopt.cmdline=speed
+pm.dexopt.inactive=speed
+dalvik.vm.isa.arm64.variant=cortex-a76
+dalvik.vm.dex2oat-flags=--generate-build-id
+# So that it also fits where address space is scarce.
+dalvik.vm.dex2oat-Xmx=384m
+# Somebody waits for it. (An iPhone has six cores.)
+dalvik.vm.dex2oat-threads=6
+dalvik.vm.background-dex2oat-threads=2
+dalvik.vm.dex2oat64.enabled=true

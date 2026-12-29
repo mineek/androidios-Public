@@ -1,0 +1,49 @@
+# The part of booting that belongs to the device.
+on early-init
+    setprop ro.cold_boot_done true
+    setprop sys.use_memfd true
+    setprop apexd.status ready
+    setprop odsign.key.done 1
+    setprop odsign.verification.done 1
+
+on post-fs
+    # What processes that are not apps see there.
+    mount none /mnt/user/0 /storage bind rec
+
+on post-fs-data
+    mkdir /data/dalvik-cache/arm64 0771 root root
+    mkdir /data/user/0 0771 system system
+    mkdir /data/user_de/0 0771 system system
+    mkdir /data/system/users/0 0700 system system
+    mkdir /data/system_de/0 0770 system system
+    mkdir /data/system_ce/0 0770 system system
+    mkdir /data/misc_de/0 01771 system misc
+    mkdir /data/misc_ce/0 01771 system misc
+    mkdir /data/vendor_de/0 0771 root root
+    mkdir /data/vendor_ce/0 0771 root root
+    mkdir /data/media/0 0770 media_rw media_rw
+    exec - root root -- /system/bin/sh /vendor/etc/ios/dexopt.sh
+    exec - root root -- /system/bin/sh /vendor/etc/ios/root.sh post-fs-data
+
+on boot
+    trigger nonencrypted
+
+on nonencrypted && property:ro.ios.root=1
+    exec_background - root root -- /system/bin/sh /vendor/etc/ios/root.sh service
+
+on property:sys.boot_completed=1 && property:ro.ios.root=1
+    exec_background - root root -- /system/bin/sh /vendor/etc/ios/root.sh boot-complete
+
+on property:sys.boot_completed=1 && property:ro.ios.root=0
+    exec_background - root root -- /system/bin/sh /vendor/etc/ios/root.sh gone
+
+# Apps kept for when they are used again: by default 32, for which there is no memory.
+# Early, as everything that waits for the end of booting starts at once then.
+on property:service.bootanim.exit=1
+    exec_background - shell shell -- /system/bin/cmd device_config put activity_manager max_cached_processes 12
+    # (Nor for the ten minutes after the start in which Android ends none of them.)
+    exec_background - shell shell -- /system/bin/cmd device_config put activity_manager no_kill_cached_processes_post_boot_completed_duration_millis 0
+
+on property:sys.boot_completed=1
+    # iOS turns the screen off, and the app stops with it.
+    exec_background - shell shell -- /system/bin/cmd settings put system screen_off_timeout 2147483647

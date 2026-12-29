@@ -1,0 +1,130 @@
+diff --git a/src/aarch64/macro-assembler-aarch64.cc b/src/aarch64/macro-assembler-aarch64.cc
+index af90a42..302ac3d 100644
+--- a/src/aarch64/macro-assembler-aarch64.cc
++++ b/src/aarch64/macro-assembler-aarch64.cc
+@@ -1770,6 +1770,14 @@ void MacroAssembler::ComputeAddress(const Register& dst,
+                                     const MemOperand& mem_op) {
+   // We cannot handle pre-indexing or post-indexing.
+   VIXL_ASSERT(mem_op.GetAddrMode() == Offset);
++  if (mem_op.IsHeapReference()) {
++    VIXL_ASSERT(!dst.Aliases(mem_op.GetRegisterOffset()));
++    Add(dst, mem_op.GetHeapRegister(), Operand(mem_op.GetReference(), UXTW));
++    if (!mem_op.IsPlainRegister()) {
++      ComputeAddress(dst, mem_op.WithBase(dst));
++    }
++    return;
++  }
+   Register base = mem_op.GetBaseRegister();
+   if (mem_op.IsImmediateOffset()) {
+     Add(dst, base, mem_op.GetOffset());
+@@ -2011,6 +2019,39 @@ void MacroAssembler::LoadStoreMacro(const CPURegister& rt,
+   int64_t offset = addr.GetOffset();
+   unsigned access_size = CalcLSDataSize(op);
+ 
++  if (addr.IsHeapReference()) {
++    VIXL_ASSERT(addr.GetAddrMode() == Offset);
++    UseScratchRegisterScope temps(this);
++    // A load to a scratch register can use that one: nothing needs it if the
++    // load faults.
++    bool reuse = rt.IsRegister() &&
++                 ((rt.GetCode() == ip0.GetCode()) ||
++                  (rt.GetCode() == ip1.GetCode())) &&
++                 ((op & LoadStoreMask) != STR_w) &&
++                 ((op & LoadStoreMask) != STR_x) &&
++                 ((op & LoadStoreMask) != STRB_w) &&
++                 ((op & LoadStoreMask) != STRH_w) &&
++                 !rt.Aliases(addr.GetRegisterOffset());
++    Register temp = reuse ? Register(rt.GetCode(), kXRegSize) : temps.AcquireX();
++    add(temp, addr.GetHeapRegister(), Operand(addr.GetReference(), UXTW));
++    if (addr.IsImmediateOffset() && !IsImmLSScaled(offset, access_size) &&
++        !IsImmLSUnscaled(offset)) {
++      int64_t low = offset & 0xfff;
++      if (IsImmAddSub(offset - low) &&
++          (IsImmLSScaled(low, access_size) || IsImmLSUnscaled(low))) {
++        add(temp, temp, offset - low);
++        LoadStore(rt, MemOperand(temp, low), op);
++      } else {
++        Register temp_offset = temps.AcquireX();
++        Mov(temp_offset, offset);
++        LoadStore(rt, MemOperand(temp, temp_offset), op);
++      }
++    } else {
++      LoadStore(rt, addr.WithBase(temp), op);
++    }
++    return;
++  }
++
+   // Check if an immediate offset fits in the immediate field of the
+   // appropriate instruction. If not, emit two instructions to perform
+   // the operation.
+@@ -2059,6 +2100,18 @@ void MacroAssembler::LoadStorePairMacro(const CPURegister& rt,
+   //  * 1 instruction to update the base
+   MacroEmissionCheckScope guard(this);
+ 
++  if (addr.IsHeapReference()) {
++    VIXL_ASSERT(addr.IsImmediateOffset());
++    UseScratchRegisterScope temps(this);
++    bool reuse = rt.IsRegister() && ((op & LoadStorePairLBit) != 0) &&
++                 ((rt.GetCode() == ip0.GetCode()) ||
++                  (rt.GetCode() == ip1.GetCode()));
++    Register temp = reuse ? Register(rt.GetCode(), kXRegSize) : temps.AcquireX();
++    add(temp, addr.GetHeapRegister(), Operand(addr.GetReference(), UXTW));
++    LoadStorePairMacro(rt, rt2, addr.WithBase(temp), op);
++    return;
++  }
++
+   int64_t offset = addr.GetOffset();
+   unsigned access_size = CalcLSPairDataSize(op);
+ 
+diff --git a/src/aarch64/operands-aarch64.h b/src/aarch64/operands-aarch64.h
+index 5469542..ae7713d 100644
+--- a/src/aarch64/operands-aarch64.h
++++ b/src/aarch64/operands-aarch64.h
+@@ -400,7 +400,38 @@ class MemOperand {
+              unsigned shift_amount = 0);
+   MemOperand(Register base, const Operand& offset, AddrMode addrmode = Offset);
+ 
+-  const Register& GetBaseRegister() const { return base_; }
++  // An operand whose base is a 32-bit reference, relative to `heap`: the address
++  // is heap + ZeroExtend(ref) + offset. Only the macros that check
++  // `IsHeapReference()` take one; for the others `GetBaseRegister()` aborts.
++  static MemOperand HeapReference(Register heap, Register ref, int64_t offset) {
++    MemOperand operand(ref.X(), offset);
++    operand.heap_ = heap;
++    return operand;
++  }
++  static MemOperand HeapReference(Register heap,
++                                  Register ref,
++                                  Register regoffset,
++                                  Shift shift = LSL,
++                                  unsigned shift_amount = 0) {
++    MemOperand operand(ref.X(), regoffset, shift, shift_amount);
++    operand.heap_ = heap;
++    return operand;
++  }
++  bool IsHeapReference() const { return heap_.IsValid(); }
++  const Register& GetHeapRegister() const { return heap_; }
++  Register GetReference() const { return base_.W(); }
++  // The same offset, from an address that is known.
++  MemOperand WithBase(Register base) const {
++    MemOperand operand = *this;
++    operand.base_ = base;
++    operand.heap_ = NoReg;
++    return operand;
++  }
++
++  const Register& GetBaseRegister() const {
++    VIXL_CHECK(!IsHeapReference());
++    return base_;
++  }
+ 
+   // If the MemOperand has a register offset, return it. (This also applies to
+   // pre- and post-index modes.) Otherwise, return NoReg.
+@@ -468,6 +499,7 @@ class MemOperand {
+   Shift shift_;
+   Extend extend_;
+   unsigned shift_amount_;
++  Register heap_;
+ };
+ 
+ // SVE supports memory operands which don't make sense to the core ISA, such as
