@@ -82,8 +82,13 @@ struct mm *mm_copy(struct mm *mm) {
         mm_release(new_mm);
         return NULL;
     }
-    pt_copy_on_write(&mm->mem, &new_mm->mem, 0, MEM_PAGES);
+    const int err = pt_copy_on_write(&mm->mem, &new_mm->mem, 0, MEM_PAGES);
     write_wrunlock(&mm->mem.lock);
+    if (err < 0) {                         // half of it is no process
+        printk("SPACE: no memory for a copy of %s (%d)\n", current->comm, current->tgid);
+        mm_release(new_mm);
+        return NULL;
+    }
     return new_mm;
 }
 
@@ -174,7 +179,11 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
             page = image ? nmem_find_hole_for_file(current->mem, image, pages, prot & P_EXEC) : BAD_PAGE;
             if (!image) return _EBADF;
             fd_close(image);
-        } else if ((flags & MMAP_NORESERVE) && pages >= 0x10000)
+        // Never code: what is written, stacks and heaps before they are (bionic and Scudo say
+        // NORESERVE; its linker and ART, who load code in what they reserved, do not).
+        } else if (nm && !(prot & P_EXEC) && ((prot & P_WRITE) || (flags & MMAP_NORESERVE) || !(flags & MMAP_ANONYMOUS)))
+            page = nmem_find_hole_for_data(current->mem, pages, (prot & P_WRITE) && (flags & MMAP_ANONYMOUS) && (flags & MMAP_PRIVATE));
+        else if ((flags & MMAP_NORESERVE) && pages >= 0x10000)
             page = pt_find_hole_high(current->mem, pages);
         else
 #endif
@@ -182,11 +191,14 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
             page = BAD_PAGE;
             if (nm && !prot && (flags & (MMAP_ANONYMOUS | MMAP_PRIVATE)) == (MMAP_ANONYMOUS | MMAP_PRIVATE)) {
                 pages_t given;
-                page = nmem_find_library(current->mem, current->cpu.regs[19], pages, &given);
+                // Which register has the linker's object is up to its compiler: x19
+                // in Android 16, x26 in One UI 9. Only the right one looks like it.
+                for (int r = 19; r <= 28 && page == BAD_PAGE; r++)
+                    page = nmem_find_library(current->mem, current->cpu.regs[r], pages, &given);
+                if (page != BAD_PAGE) nmem_steady_linker(&current->cpu);
                 if (page != BAD_PAGE) pages = given;
+                else page = nmem_find_open_file(current->mem, pages);
             }
-            if (nm && (prot & P_WRITE) && (flags & (MMAP_ANONYMOUS | MMAP_PRIVATE)) == (MMAP_ANONYMOUS | MMAP_PRIVATE))
-                page = nmem_find_hole_for_data(current->mem, pages);
             if (page == BAD_PAGE) page = pt_find_hole(current->mem, pages);
         }
         if (page == BAD_PAGE && reservation && len >= 1ull << 30 && (page = nmem_reserve_paper(current->mem, pages)) != BAD_PAGE)
@@ -312,10 +324,11 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
 
 // Code that is new here may have to be translated first.
 static void prepare_image(dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
-    if (!current->mem->nm || (flags & (MMAP_ANONYMOUS | MMAP_SHARED)) || (offset && !(prot & P_EXEC))) return;
+    if (!current->mem->nm || (flags & (MMAP_ANONYMOUS | MMAP_SHARED))) return;
     struct fd *fd = f_get_retain(fd_no);
     if (!fd) return;
-    late_prepare(fd);
+    if (fd->original) late_prepare_part(fd, offset);
+    if (!offset || (prot & P_EXEC)) late_prepare(fd, prot & P_EXEC);
     fd_close(fd);
 }
 

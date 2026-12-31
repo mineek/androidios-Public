@@ -105,6 +105,22 @@ void notify(cond_t *cond);
 // Wake up one waiter.
 void notify_once(cond_t *cond);
 
+// Where one thread sleeps. An unpark is remembered until the owner has slept or
+// looked, so neither a wake nor a signal can come "too early". Hence waits need no
+// periodic look at what they wait for: check the condition, park, check again.
+// Only the owner parks; who unparks makes the condition true first.
+typedef struct { _Atomic uint32_t state; } parker_t;
+enum { PARK_EMPTY, PARK_NOTIFIED, PARK_ASLEEP };
+// Returns after an unpark, ns nanoseconds (0: no limit), or for no reason.
+void park(parker_t *parker, uint64_t ns);
+// The first half of an unpark, for under a lock: whether unpark_wake() has to
+// follow. That only uses the address, so the owner may be gone by then.
+static inline bool unpark_prepare(parker_t *parker) {
+    return atomic_exchange_explicit(&parker->state, PARK_NOTIFIED, memory_order_seq_cst) == PARK_ASLEEP;
+}
+void unpark_wake(parker_t *parker);
+static inline void unpark(parker_t *parker) { if (unpark_prepare(parker)) unpark_wake(parker); }
+
 // A read-write lock that never sleeps for long: who has to wait looks again.
 // macOS's pthread_rwlock_t, mixed with tries, left readers asleep for good while
 // nobody held it.

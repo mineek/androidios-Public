@@ -3,7 +3,7 @@
 #define MINI_ELF_H
 #include <stdint.h>
 #define ELFMAG "\177ELF"
-enum { ELFCLASS64 = 2, EM_AARCH64 = 183, ET_DYN = 3, PT_LOAD = 1, PT_NOTE = 4, PT_GNU_STACK = 0x6474e551, PF_X = 1, PF_W = 2, PF_R = 4,
+enum { ELFCLASS64 = 2, EM_AARCH64 = 183, ET_DYN = 3, PT_LOAD = 1, PT_NOTE = 4, PT_GNU_STACK = 0x6474e551, PT_GNU_RELRO = 0x6474e552, PF_X = 1, PF_W = 2, PF_R = 4,
        SHT_PROGBITS = 1, SHT_NOBITS = 8, SHT_DYNSYM = 11, SHF_EXECINSTR = 4, STT_FUNC = 2, NT_GNU_BUILD_ID = 3 };
 typedef struct { unsigned char e_ident[16]; uint16_t e_type, e_machine; uint32_t e_version; uint64_t e_entry, e_phoff, e_shoff;
     uint32_t e_flags; uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx; } Elf64_Ehdr;

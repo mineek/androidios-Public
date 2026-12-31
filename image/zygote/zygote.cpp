@@ -131,12 +131,24 @@ struct Resources {
         available = info.freeram * info.mem_unit;
         threads = info.procs;
     }
-    bool keep_spare() const { return threads < 700 && available >= (1024ull << 20); }
+    bool keep_spare() const { return threads < 640 && available >= (1024ull << 20); }
     unsigned interval_ms() const {
-        if (threads >= 860 || available < (512ull << 20)) return 1000;
-        if (threads >= 800 || available < (768ull << 20)) return 500;
-        if (threads >= 750 || available < (1024ull << 20)) return 250;
-        if (threads >= 700 || available < (1536ull << 20)) return 100;
+        // The Mac's One UI image already exceeds the iPhone thread budget
+        // before boot completes. Delaying each service by 1.75 s makes
+        // SetupWizard time out waiting for its content providers.
+        static const bool samsung = access("/vendor/etc/vintf/manifest/ios-samsung.xml", F_OK) == 0;
+        if (samsung && available >= (1024ull << 20)) {
+            if (threads >= 2400) return 1750;
+            if (threads >= 2000) return 450;
+            if (threads >= 1400) return 150;
+            return threads >= 800 ? 75 : 0;
+        }
+        // Play services and the Play Store together can add over 80
+        // threads after we have replied to both launches.
+        if (threads >= 800 || available < (512ull << 20)) return 1750;
+        if (threads >= 760 || available < (768ull << 20)) return 900;
+        if (threads >= 704 || available < (1024ull << 20)) return 450;
+        if (threads >= 640 || available < (1536ull << 20)) return 150;
         return 0;
     }
 };

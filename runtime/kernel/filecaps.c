@@ -9,6 +9,7 @@
 #include "kernel/task.h"
 #include "kernel/filecaps.h"
 #include "fs/fd.h"
+#include "fs/inode.h"
 #include "fs/path.h"
 #include "android/selinux.h"
 
@@ -34,8 +35,13 @@ int file_caps_host_remove(int fd) {
 }
 int file_caps_strip(struct fd *fd) {
     if (!fd->mount || !fd->mount->fs->remove_file_caps || !S_ISREG(fd->type)) return 0;
+    if (fd->inode && atomic_load(&fd->inode->no_caps)) return 0;
+    // Announced first: whoever sets some in the meantime takes it back.
+    if (fd->inode) atomic_store(&fd->inode->no_caps, true);
     int err = fd->mount->fs->remove_file_caps(fd);
-    return err == _ENODATA || err == _EOPNOTSUPP ? 0 : err;
+    if (err == _ENODATA || err == _EOPNOTSUPP) err = 0;
+    if (err && fd->inode) atomic_store(&fd->inode->no_caps, false);
+    return err;
 }
 // Linux VFS_CAP_REVISION_1/2, and revision 3 with initial-namespace rootid 0.
 // Namespaced root IDs require a separate ownership translation implementation.
@@ -90,7 +96,10 @@ static dword_t caps_op(struct fd *fd, enum xop op, addr_t name,
             uint32_t magic; memcpy(&magic, bytes, 4);
             magic = 0x02000000u | (magic & 1); memcpy(bytes, &magic, 4); size = 20;
         }
-        return fd->mount->fs->set_file_caps ? fd->mount->fs->set_file_caps(fd, bytes, size, flags) : _EOPNOTSUPP;
+        if (!fd->mount->fs->set_file_caps) return _EOPNOTSUPP;
+        err = fd->mount->fs->set_file_caps(fd, bytes, size, flags);
+        if (fd->inode) atomic_store(&fd->inode->no_caps, false);
+        return err;
     }
     if (op == XREMOVE) return fd->mount->fs->remove_file_caps ? fd->mount->fs->remove_file_caps(fd) : _EOPNOTSUPP;
     ssize_t n = fd->mount->fs->get_file_caps(fd, bytes, sizeof bytes);

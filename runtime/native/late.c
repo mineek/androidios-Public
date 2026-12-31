@@ -20,12 +20,13 @@
 #include "native/native.h"
 #include "native/native_mem.h"
 #include "kernel/calls.h"
+#include "kernel/mm.h"
 #include "kernel/task.h"
 
 #define ELFPACK_LIBRARY
 #include "../../tools/elfpack/elfpack.c"
 
-#define VERSION 2                          // change it when elfpack's output changes
+#define VERSION 4                          // change it when elfpack's output changes
 #define KEEP_DAYS 60                       // for what is no longer used
 #define KEEP_BYTES (6ull << 30)
 
@@ -181,17 +182,44 @@ static bool make(const char *path, const char *name, uint8_t *file, size_t size,
     return false;
 }
 
-// The whole file, with readable zeros behind it.
-static uint8_t *load_file(int fd, off_t size) {
-    uint8_t *file = calloc(1, size + 4096);
+// A file can shrink while we translate it. On APFS, privately map a
+// temporary clone so clean input pages can be reclaimed even on cache hits.
+// Callers serialize access with lock. Keep the extra readable zero padding.
+struct snapshot { uint8_t *data; size_t mapped; };
+static void drop_file(struct snapshot file) {
+    if (file.mapped) munmap(file.data, file.mapped);
+    else free(file.data);
+}
+static struct snapshot load_file(int fd, off_t size) {
+    if (size < 0 || size > INT64_MAX - 4096) return (struct snapshot) {0};
+    const size_t length = size + 4096;
+    if (size >= (4 << 20)) {
+        char tmp[1100];
+        snprintf(tmp, sizeof tmp, "%s/.input", dir);
+        unlink(tmp);
+        if (!fclonefileat(fd, AT_FDCWD, tmp, 0)) {
+            chmod(tmp, 0600);
+            int copy = open(tmp, O_RDWR | O_CLOEXEC);
+            unlink(tmp);
+            if (copy >= 0) {
+                struct stat st;
+                void *p = MAP_FAILED;
+                if (!fstat(copy, &st) && st.st_size == size && !ftruncate(copy, length))
+                    p = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE, copy, 0);
+                close(copy);
+                if (p != MAP_FAILED) return (struct snapshot) {p, length};
+            }
+        }
+    }
+    uint8_t *file = calloc(1, length);
     off_t got = 0;
     while (file && got < size) {
         ssize_t n = pread(fd, file + got, size - got < 1 << 30 ? size - got : 1 << 30, got);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { free(file); return NULL; }
+        if (n <= 0) { free(file); return (struct snapshot) {0}; }
         got += n;
     }
-    return file;
+    return (struct snapshot) {file, 0};
 }
 static void name_of(const uint8_t *file, off_t size, uint8_t hash[CC_SHA256_DIGEST_LENGTH], char *path, size_t path_size, const char *suffix) {
     CC_SHA256_CTX c; CC_SHA256_Init(&c);
@@ -202,7 +230,7 @@ static void name_of(const uint8_t *file, off_t size, uint8_t hash[CC_SHA256_DIGE
     snprintf(path + n, path_size - n, "%s", suffix);
 }
 
-void late_prepare(struct fd *fd) {
+void late_prepare(struct fd *fd, bool executable) {
     struct stat st;
     Elf64_Ehdr eh;
     if (!signer || !native_available() || !stat_file(fd, &st) || look_up(&st)) return;
@@ -222,9 +250,22 @@ void late_prepare(struct fd *fd) {
     char error[512] = "", name[1024] = "?";
     fcntl(fd->real_fd, F_GETPATH_NOFIRMLINK, name);
     const char *leaf = strrchr(name, '/'); leaf = leaf ? leaf + 1 : name;
+    // artd reads the headers of every compiled package on an update. These
+    // mappings never execute. Do not populate the translation cache or mark
+    // the file as known before the app itself has requested it.
+    const char *ext = strrchr(leaf, '.');
+    if (!executable && ext && !strcmp(ext, ".odex") && current->mm->exefile) {
+        char exe[1024];
+        if (!fcntl(current->mm->exefile->real_fd, F_GETPATH_NOFIRMLINK, exe) &&
+            strrchr(exe, '/') && !strcmp(strrchr(exe, '/'), "/artd")) {
+            pthread_mutex_unlock(&lock);
+            return;
+        }
+    }
     bool made = false;
     // A copy, since the file can change or shrink meanwhile; zeros follow it.
-    uint8_t *file = load_file(fd->real_fd, st.st_size);
+    struct snapshot input = load_file(fd->real_fd, st.st_size);
+    uint8_t *file = input.data;
     if (file) {
         uint8_t hash[CC_SHA256_DIGEST_LENGTH];
         char path[1100]; name_of(file, st.st_size, hash, path, sizeof path, "");
@@ -235,7 +276,7 @@ void late_prepare(struct fd *fd) {
         if (!mod && (made = make(path, leaf, file, st.st_size, hash, error, sizeof error)))
             mod = native_add_late(path, error, sizeof error);
     } else snprintf(error, sizeof error, "could not read it");
-    free(file);
+    drop_file(input);
     remember(&st, mod);
     pthread_mutex_unlock(&lock);
     clock_gettime(CLOCK_MONOTONIC, &to);
@@ -287,11 +328,13 @@ static bool has_room(const struct buf *b) {
 // A library that the app has code for, but from a system image that nobody prepared: a clone, with
 // room behind it for the stubs.
 static char *give_room(struct fd *fd, const struct stat *st, const struct np_mod *mod) {
+    if (mod->stub_start == mod->stub_end) return NULL;
     char path[1100], tmp[1200];
     uint8_t hash[CC_SHA256_DIGEST_LENGTH];
-    struct buf b = {.p = load_file(fd->real_fd, st->st_size), .n = st->st_size};
+    struct snapshot input = load_file(fd->real_fd, st->st_size);
+    struct buf b = {.p = input.data, .n = st->st_size};
     if (!b.p) return NULL;
-    if (mod->stub_start == mod->stub_end || has_room(&b)) { free(b.p); return NULL; }
+    if (has_room(&b)) { drop_file(input); return NULL; }
     name_of(b.p, b.n, hash, path, sizeof path, ".so");
     bool ok = !access(path, F_OK);
     if (ok) utimes(path, NULL);
@@ -311,7 +354,7 @@ static char *give_room(struct fd *fd, const struct stat *st, const struct np_mod
         }
         ok = ok || save(path, &b);
     }
-    free(b.p);
+    drop_file(input);
     return ok ? strdup(path) : NULL;
 }
 
@@ -323,21 +366,22 @@ static char *convert(struct fd *fd, const struct stat *st) {
     fcntl(fd->real_fd, F_GETPATH_NOFIRMLINK, name);
     const char *leaf = strrchr(name, '/'); leaf = leaf ? leaf + 1 : name;
     uint8_t hash[CC_SHA256_DIGEST_LENGTH];
-    struct buf b = {.p = load_file(fd->real_fd, st->st_size), .n = st->st_size};
+    struct snapshot input = load_file(fd->real_fd, st->st_size);
+    struct buf b = {.p = input.data, .n = st->st_size};
     if (!b.p) return NULL;
-    if (has_room(&b)) { free(b.p); return NULL; }
+    if (has_room(&b)) { drop_file(input); return NULL; }
     name_of(b.p, b.n, hash, path, sizeof path, ".so");
-    if (!access(path, F_OK)) { utimes(path, NULL); free(b.p); return strdup(path); }
+    if (!access(path, F_OK)) { utimes(path, NULL); drop_file(input); return strdup(path); }
     const bool move = needs_moving(b.p, b.n);
     if (move) {
         struct buf new = {0};
         const char *why = move_image(b.p, b.n, &new);
-        free(b.p);
+        drop_file(input);
         if (why) { printk("LATE: %s: made for 4K pages, and %s\n", leaf, why); return NULL; }
         const size_t n = new.n;
         static const uint8_t zero[4096];
         put(&new, zero, sizeof zero);
-        b = new; b.n = n;
+        b = new; b.n = n; input = (struct snapshot) {b.p, 0};
     }
     const bool code = signer && native_available() && translate(leaf, b.p, b.n, true, hash, error, sizeof error);
     bool ok = (move || code) && save(path, &b);
@@ -347,11 +391,238 @@ static char *convert(struct fd *fd, const struct stat *st) {
         finish(made, hash, error, sizeof error);
     }
     forget();
-    free(b.p);
+    drop_file(input);
     clock_gettime(CLOCK_MONOTONIC, &to);
     printk("LATE: %s: %s%s (%ld KB, %ld ms)\n", leaf, move ? "moved to 16K pages, " : "", error[0] ? error : code ? "translated" : "not translated", (long) (st->st_size >> 10),
         (long) (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000);
     return ok ? strdup(path) : NULL;
+}
+
+// ---- libraries in APKs --------------------------------------------------------
+//
+// Most apps leave their libraries in the APK, from where the linker maps them. It is given
+// a clone of that, with a copy of each library behind everything else, prepared like that of
+// a file, and a new directory that points there. What was made of a library is found by the
+// hash that the directory has with it.
+#define HASH_ID 0x4c58                     // of an extra field
+struct part { off_t start, size; uint8_t hash[20]; const struct np_mod *_Atomic mod; _Atomic bool tried; };
+struct bundle { struct bundle *next; dev_t dev; ino_t ino; size_t n; struct part parts[]; };
+static struct bundle *_Atomic bundles;     // entries are never freed
+
+static uint32_t le16(const uint8_t *p) { return p[0] | p[1] << 8; }
+static uint32_t le32(const uint8_t *p) { return le16(p) | le16(p + 2) << 16; }
+static void to16(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; }
+static void to32(uint8_t *p, uint32_t v) { to16(p, v); to16(p + 2, v >> 16); }
+static bool read_all(int fd, void *p, size_t n, off_t at) {
+    for (char *c = p; n; ) {
+        const ssize_t got = pread(fd, c, n < 1 << 30 ? n : 1 << 30, at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        c += got; at += got; n -= got;
+    }
+    return true;
+}
+
+// The directory of a zip file, followed by its end record.
+struct directory { uint8_t *p; size_t size; unsigned count; };
+static struct directory read_directory(int fd, off_t size) {
+    struct directory d = {0};
+    uint8_t tail[22];
+    // APKs have no comment as a rule. Do without the others.
+    if (size < 22 || size > 0xffffffffll || !read_all(fd, tail, 22, size - 22) || le32(tail) != 0x06054b50) return d;
+    const uint32_t n = le32(tail + 12), at = le32(tail + 16);
+    if (!n || at == 0xffffffff || (off_t) at + n > size - 22 || !(d.p = malloc(n + 22))) return d;
+    if (!read_all(fd, d.p, n, at)) { free(d.p); return (struct directory) {0}; }
+    memcpy(d.p + n, tail, 22);
+    d.size = n; d.count = le16(tail + 10);
+    return d;
+}
+// Length of the entry at at, 0 if it is damaged.
+static size_t entry_length(const struct directory *d, size_t at) {
+    const uint8_t *e = d->p + at;
+    if (at + 46 > d->size || le32(e) != 0x02014b50) return 0;
+    const size_t n = 46 + le16(e + 28) + le16(e + 30) + le16(e + 32);
+    return at + n <= d->size ? n : 0;
+}
+// Some have them elsewhere than in lib, but what is there for other processors is of no use.
+static bool is_library(const uint8_t *e) {
+    static const char lib[] = "lib/", ours[] = "lib/arm64-v8a/";
+    const size_t n = le16(e + 28);
+    const char *name = (const char *) e + 46;
+    if (n < 4 || memcmp(name + n - 3, ".so", 3) || le16(e + 10) || le32(e + 20) != le32(e + 24)) return false;
+    return memcmp(name, lib, 4) || (n > sizeof ours && !memcmp(name, ours, sizeof ours - 1));
+}
+
+static bool open_bundle(const char *path) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return false;
+    struct directory d = {0};
+    if (!fstat(fd, &st)) d = read_directory(fd, st.st_size);
+    close(fd);
+    struct bundle *b = d.p ? calloc(1, sizeof *b + d.count * sizeof b->parts[0]) : NULL;
+    size_t k = 0;
+    for (size_t at = 0, n; b && k < d.count && (n = entry_length(&d, at)); at += n) {
+        const uint8_t *e = d.p + at, *x = e + 46 + le16(e + 28);
+        if (!is_library(e) || le16(e + 30) != 24 || le16(x) != HASH_ID || le16(x + 2) != 20) continue;
+        b->parts[k].start = le32(e + 42) + 30 + le16(e + 28); b->parts[k].size = le32(e + 24);
+        memcpy(b->parts[k++].hash, x + 4, 20);
+    }
+    free(d.p);
+    if (!k) { free(b); return false; }
+    b = realloc(b, sizeof *b + k * sizeof b->parts[0]) ?: b;     // most entries are something else
+    b->dev = st.st_dev; b->ino = st.st_ino; b->n = k; b->next = bundles;
+    atomic_store(&bundles, b);             // with the lock held
+    return true;
+}
+
+// One library to behind the end of a clone. Moves *end; leaves it if this one stays as it is.
+static void put_library(int out, uint8_t *e, off_t *end, struct buf *directory, const char *apk) {
+    uint8_t head[30], hash[CC_SHA256_DIGEST_LENGTH];
+    char error[512] = "", name[256], path[1100];
+    const size_t name_len = le16(e + 28), size = le32(e + 24);
+    size_t leaf = name_len;
+    while (leaf && e[46 + leaf - 1] != '/') leaf--;
+    snprintf(name, sizeof name, "%.*s", (int) (name_len - leaf), (char *) e + 46 + leaf);
+    struct buf b = {0};
+    if (read_all(out, head, 30, le32(e + 42)) && le32(head) == 0x04034b50 && (b.p = calloc(1, size + 4096)) &&
+        read_all(out, b.p, size, (off_t) le32(e + 42) + 30 + le16(head + 26) + le16(head + 28)) && headers_ok(b.p, size)) {
+        b.n = size;
+        if (needs_moving(b.p, b.n)) {
+            struct buf new = {0};
+            const char *why = move_image(b.p, b.n, &new);
+            free(b.p); b = (struct buf) {0};
+            if (why) snprintf(error, sizeof error, "made for 4K pages, and %s", why);
+            else { static const uint8_t zero[4096]; b.n = new.n; put(&new, zero, sizeof zero); b.p = new.p; }
+        }
+        // Only for the headers now, which say how much room there is. Not all are ever used.
+        static const uint8_t none[20];
+        if (b.n && !translate(name, b.p, b.n, true, none, error, sizeof error)) b.n = 0;
+        forget();
+    }
+    const off_t data = ALIGN(*end + 30 + name_len);
+    if (b.n && data + (off_t) b.n < 0xf0000000ll) {
+        name_of(b.p, b.n, hash, path, sizeof path, "");
+        uint8_t local[30] = {0}, extra[24];
+        memcpy(local, e, 4); to32(local, 0x04034b50);
+        memcpy(local + 4, e + 6, 6);       // version, flags, method
+        to16(local + 6, le16(local + 6) & ~8u);                    // the sizes are here, not behind the data
+        memcpy(local + 10, e + 12, 8);     // time, checksum: that of the original
+        to32(local + 18, (uint32_t) b.n); to32(local + 22, (uint32_t) b.n);
+        to16(local + 26, (uint32_t) name_len);
+        if (pwrite(out, local, 30, data - 30 - name_len) == 30 && pwrite(out, e + 46, name_len, data - name_len) == (ssize_t) name_len &&
+            pwrite(out, b.p, b.n, data) == (ssize_t) b.n) {
+            uint8_t fixed[46]; memcpy(fixed, e, 46);
+            to16(fixed + 8, le16(fixed + 8) & ~8u);
+            to32(fixed + 20, (uint32_t) b.n); to32(fixed + 24, (uint32_t) b.n);
+            to16(fixed + 30, 24); to16(fixed + 32, 0);
+            to32(fixed + 42, (uint32_t) (data - 30 - name_len));
+            to16(extra, HASH_ID); to16(extra + 2, 20); memcpy(extra + 4, hash, 20);
+            put(directory, fixed, 46); put(directory, e + 46, name_len); put(directory, extra, 24);
+            *end = data + b.n;
+            free(b.p);
+            return;
+        }
+    }
+    if (error[0]) printk("LATE: %s in %s: %s\n", name, apk, error);
+    free(b.p);
+    put(directory, e, 46 + name_len + le16(e + 30) + le16(e + 32));
+}
+
+// The path of a clone for the linker, or NULL.
+static char *convert_apk(struct fd *fd, const struct stat *st) {
+    struct timespec from, to;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    if (!signer || !native_available()) return NULL;
+    struct directory d = read_directory(fd->real_fd, st->st_size);
+    if (!d.p) return NULL;
+    char name[1024] = "?", path[1100], tmp[1200];
+    fcntl(fd->real_fd, F_GETPATH_NOFIRMLINK, name);
+    const char *leaf = strrchr(name, '/'); leaf = leaf ? leaf + 1 : name;
+    uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+    name_of(d.p, d.size + 22, hash, path, sizeof path, ".apk");  // it has the checksums of everything
+    bool ok = !access(path, F_OK);
+    unsigned libraries = 0;
+    if (ok) utimes(path, NULL);
+    else {
+        for (size_t at = 0, n; (n = entry_length(&d, at)); at += n) libraries += is_library(d.p + at);
+        snprintf(tmp, sizeof tmp, "%s.new", path);
+        unlink(tmp);
+        if (libraries && !fclonefileat(fd->real_fd, AT_FDCWD, tmp, 0)) {
+            chmod(tmp, 0644);
+            const int out = open(tmp, O_RDWR | O_CLOEXEC);
+            struct buf directory = {0};
+            off_t end = st->st_size;
+            for (size_t at = 0, n; out >= 0 && (n = entry_length(&d, at)); at += n) {
+                if (is_library(d.p + at)) put_library(out, d.p + at, &end, &directory, leaf);
+                else put(&directory, d.p + at, n);
+            }
+            uint8_t *tail = d.p + d.size;
+            to32(tail + 12, (uint32_t) directory.n); to32(tail + 16, (uint32_t) end);
+            put(&directory, tail, 22);
+            ok = out >= 0 && end > st->st_size && pwrite(out, directory.p, directory.n, end) == (ssize_t) directory.n;
+            if (out >= 0) close(out);
+            free(directory.p);
+            ok = ok && !rename(tmp, path);
+            if (!ok) unlink(tmp);
+        }
+    }
+    free(d.p);
+    if (ok && !open_bundle(path)) { unlink(path); ok = false; }
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    if (libraries) printk("LATE: %s: %s with %u libraries (%ld KB, %ld ms)\n", leaf, ok ? "cloned" : "could not be cloned", libraries, (long) (st->st_size >> 10),
+        (long) (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000);
+    return ok ? strdup(path) : NULL;
+}
+
+static struct part *find_part(struct fd *fd, off_t offset) {
+    struct stat st;
+    if (!fd->original || !atomic_load(&bundles) || !stat_file(fd, &st)) return NULL;
+    for (struct bundle *b = bundles; b; b = b->next) {
+        if (b->ino != st.st_ino || b->dev != st.st_dev) continue;
+        for (size_t i = 0; i < b->n; i++)
+            if (offset >= b->parts[i].start && offset < b->parts[i].start + b->parts[i].size) return &b->parts[i];
+        break;
+    }
+    return NULL;
+}
+
+const struct np_mod *late_find_part(struct fd *fd, off_t offset, off_t *start) {
+    struct part *p = find_part(fd, offset);
+    if (!p) return NULL;
+    *start = p->start;
+    return p->mod;
+}
+
+void late_prepare_part(struct fd *fd, off_t offset) {
+    struct part *p = find_part(fd, offset);
+    if (!p || p->tried) return;
+    pthread_mutex_lock(&lock);
+    if (p->tried) { pthread_mutex_unlock(&lock); return; }
+    struct timespec from, to;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    char path[1100], error[512] = "", name[1024] = "?";
+    fcntl(fd->original - 1, F_GETPATH_NOFIRMLINK, name);
+    const char *leaf = strrchr(name, '/'); leaf = leaf ? leaf + 1 : name;
+    int n = snprintf(path, sizeof path, "%s/%d-", dir, VERSION);
+    for (int i = 0; i < 20; i++) n += snprintf(path + n, sizeof path - n, "%02x", p->hash[i]);
+    const struct np_mod *mod = NULL;
+    bool made = false;
+    if (!access(path, F_OK)) {
+        utimes(path, NULL);
+        if (!(mod = native_add_late(path, error, sizeof error))) unlink(path);
+    }
+    uint8_t *file = mod ? NULL : calloc(1, p->size + 4096);
+    if (file && read_all(fd->real_fd, file, p->size, p->start) && (made = make(path, leaf, file, p->size, p->hash, error, sizeof error)))
+        mod = native_add_late(path, error, sizeof error);
+    free(file);
+    atomic_store(&p->mod, mod);
+    atomic_store(&p->tried, true);
+    if (mod) snprintf(status, sizeof status, "%u more images", ++added);
+    pthread_mutex_unlock(&lock);
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    if (made || !mod) printk("LATE: library in %s: %s (%ld KB, %ld ms)\n", leaf, mod ? "translated" : error, (long) (p->size >> 10),
+        (long) (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000);
 }
 
 void late_library(struct fd *fd) {
@@ -365,13 +636,15 @@ void late_library(struct fd *fd) {
             c->of.mtime.tv_sec == st.st_mtimespec.tv_sec && c->of.mtime.tv_nsec == st.st_mtimespec.tv_nsec) break
     FIND();
     if (!c) {
-        if (pread(fd->real_fd, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.e_ident, ELFMAG, 4) || eh.e_ident[4] != ELFCLASS64 ||
-            eh.e_machine != EM_AARCH64 || eh.e_type != ET_DYN || !called_by_linker()) return;
-        const struct np_mod *ours = native_find(fd);
+        if (pread(fd->real_fd, &eh, sizeof eh, 0) != sizeof eh) return;
+        const bool apk = !memcmp(eh.e_ident, "PK\3\4", 4);
+        if ((!apk && (memcmp(eh.e_ident, ELFMAG, 4) || eh.e_ident[4] != ELFCLASS64 ||
+            eh.e_machine != EM_AARCH64 || eh.e_type != ET_DYN)) || !called_by_linker()) return;
+        const struct np_mod *ours = apk ? NULL : native_find(fd);
         pthread_mutex_lock(&lock);
         FIND();
         if (!c && (c = calloc(1, sizeof *c))) {
-            *c = (struct copy) {*list, {NULL, st.st_dev, st.st_ino, st.st_size, st.st_mtimespec, NULL}, ours ? give_room(fd, &st, ours) : convert(fd, &st)};
+            *c = (struct copy) {*list, {NULL, st.st_dev, st.st_ino, st.st_size, st.st_mtimespec, NULL}, apk ? convert_apk(fd, &st) : ours ? give_room(fd, &st, ours) : convert(fd, &st)};
             atomic_store(list, c);
         }
         pthread_mutex_unlock(&lock);

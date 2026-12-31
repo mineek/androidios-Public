@@ -29,6 +29,7 @@ struct seccomp_filter {
     atomic_uint refs;
     struct seccomp_filter *parent;
     unsigned n, total;
+    uint64_t allowed[8];                   // calls that this and those before allow whatever their arguments
     struct insn code[];
 };
 
@@ -70,12 +71,13 @@ static bool valid(const struct insn *p, unsigned n) {
     return p[n - 1].code == 0x06 || p[n - 1].code == 0x16;
 }
 
-static uint32_t run(const struct seccomp_filter *f, const struct call_data *d) {
+// looked: set if it reads more than the number of the call.
+static uint32_t run(const struct seccomp_filter *f, const struct call_data *d, bool *looked) {
     uint32_t a = 0, x = 0, m[16] = {0};
     for (const struct insn *p = f->code;; p++) {
         const uint32_t k = p->k, v = p->code & 8 ? x : k;
         switch (p->code) {
-            case 0x20: memcpy(&a, (const char *) d + k, 4); break;
+            case 0x20: memcpy(&a, (const char *) d + k, 4); if (looked && k >= 8) *looked = true; break;
             case 0x80: a = sizeof *d; break;
             case 0x81: x = sizeof *d; break;
             case 0x00: a = k; break;
@@ -108,7 +110,23 @@ static uint32_t run(const struct seccomp_filter *f, const struct call_data *d) {
     }
 }
 
+static void find_allowed(struct seccomp_filter *f) {
+    for (unsigned nr = 0; nr < 512; nr++) {
+        struct call_data d = {.nr = nr, .arch = ARCH_AARCH64};
+        bool looked = false;
+        if (f->parent && !(f->parent->allowed[nr / 64] >> nr % 64 & 1)) continue;
+        if (run(f, &d, &looked) == RET_ALLOW && !looked) f->allowed[nr / 64] |= 1ull << nr % 64;
+    }
+}
+
+bool seccomp_allows(unsigned nr) {
+    if (current->seccomp_strict) return false;
+    const struct seccomp_filter *f = atomic_load_explicit(&current->seccomp, memory_order_acquire);
+    return !f || (nr < 512 && (f->allowed[nr / 64] >> nr % 64 & 1));
+}
+
 enum seccomp_verdict seccomp_check(struct cpu_state *cpu, unsigned nr) {
+    if (seccomp_allows(nr)) return SECCOMP_GOES_ON;
     if (current->seccomp_strict) {
         if (nr == 63 || nr == 64 || nr == 93 || nr == 139) return SECCOMP_GOES_ON;             // read, write, exit, rt_sigreturn
         do_exit(SIGKILL_);
@@ -117,7 +135,7 @@ enum seccomp_verdict seccomp_check(struct cpu_state *cpu, unsigned nr) {
     memcpy(d.args, cpu->regs, sizeof d.args);
     uint32_t answer = RET_ALLOW;
     for (struct seccomp_filter *f = atomic_load(&current->seccomp); f; f = f->parent) {
-        const uint32_t r = run(f, &d);
+        const uint32_t r = run(f, &d, NULL);
         if ((int32_t) (r & 0xffff0000u) < (int32_t) (answer & 0xffff0000u)) answer = r;
     }
     const uint32_t action = answer & 0xffff0000u, value = answer & 0xffff;
@@ -151,7 +169,7 @@ static int_t set_filter(dword_t flags, addr_t at) {
     if (!prog.n || prog.n > MAX_INSNS) return _EINVAL;
     if (!current->no_new_privs && !ns_capable(21)) return _EACCES;                              // CAP_SYS_ADMIN
     if (current->seccomp_strict) return _EINVAL;
-    struct seccomp_filter *f = malloc(sizeof *f + prog.n * sizeof f->code[0]);
+    struct seccomp_filter *f = calloc(1, sizeof *f + prog.n * sizeof f->code[0]);
     if (!f) return _ENOMEM;
     if (user_read(prog.code, f->code, prog.n * sizeof f->code[0])) { free(f); return _EFAULT; }
     if (!valid(f->code, prog.n)) { free(f); return _EINVAL; }
@@ -162,6 +180,7 @@ static int_t set_filter(dword_t flags, addr_t at) {
     f->parent = atomic_load(&current->seccomp);                                                 // with this thread's reference
     f->total = f->n + 4 + (f->parent ? f->parent->total : 0);
     if (f->total > MAX_CHAIN) { unlock(&pids_lock); free(f); return _ENOMEM; }
+    find_allowed(f);
     struct task *t;
     if (flags & TSYNC)
         list_for_each_entry(&current->group->threads, t, group_links)

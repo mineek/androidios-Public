@@ -1,6 +1,7 @@
 #include <sys/stat.h>
 #include "kernel/task.h"
 #include "kernel/calls.h"
+#include "kernel/rest.h"
 #include "fs/poll.h"
 
 static lock_t epoll_graph_lock = LOCK_INITIALIZER;
@@ -162,7 +163,22 @@ static int epoll_wait_description(struct fd *epoll, addr_t events_addr, int_t ma
     struct epoll_context context = {.events = events, .n = 0,
         .max_events = max_events < 128 ? max_events : 128};
     STRACE("...\n");
-    int res = poll_wait(epoll->epollfd.poll, epoll_callback, &context, timeout);
+    // A wait that is made again after a rest ends when it would have.
+    uint64_t until = 0;
+    struct timespec now, left;
+    if (timeout) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const uint64_t at = now.tv_sec * 1000000000ull + now.tv_nsec;
+        if (current->rest_pc && current->rest_pc == current->cpu.pc && current->rest_until) {
+            until = current->rest_until;
+            const uint64_t ns = until > at ? until - at : 0;
+            left = (struct timespec) {.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
+            timeout = &left;
+        } else if (timeout->tv_sec >= 0 && timeout->tv_sec < 1ll << 32) until = at + timeout->tv_sec * 1000000000ull + timeout->tv_nsec;
+    }
+    current->rest_pc = 0;
+    int res = poll_wait_or_rest(epoll->epollfd.poll, epoll_callback, &context, timeout, !timeout || until);
+    if (res == POLL_REST) { current->rest_fd = fd_retain(epoll); current->rest_until = until; return _EINTR; }
     STRACE("%d end epoll_wait", current->pid);
     if (res >= 0) {
         for (int i = 0; i < res; i++) {

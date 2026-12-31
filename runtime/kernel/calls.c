@@ -804,6 +804,7 @@ void handle_interrupt(int interrupt) {
         // Do not disguise host allocation failure as a guest page fault: a
         // mapped code page would otherwise be retried forever. Kill only the
         // affected guest process group, as for a host OOM victim.
+        printk("SPACE: no memory to translate code of %s (%d); ending it\n", current->comm, current->tgid);
         do_exit_group(SIGKILL_);
     } else if (interrupt == INT_GPF) {
         struct timespec fault_begin, fault_end;

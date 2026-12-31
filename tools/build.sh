@@ -1,19 +1,29 @@
 #!/bin/sh
-# build.sh [ipa|mac]: build everything. The ipa is signed ad hoc; the tool that
-# installs it on a device has to sign it, including Frameworks/. The Mac version
-# (Catalyst) is for tests.
+# build.sh [ipa|mac|catalyst]: build everything. The ipa is signed ad hoc; the tool that
+# installs it on a device has to sign it, including Frameworks/. Use mac for AppKit or
+# catalyst for the iOS UI on the Mac.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd); cd "$here"; what=${1:-ipa}; sys=build/system
-[ "$what" = mac ] && platform=macosx version=14.0 packs=$sys/packs || platform=iphoneos version=26.0 packs=$sys/packs-iphoneos
+case $what in
+    mac|catalyst) platform=macosx packs=$sys/packs ;;
+    ipa) platform=iphoneos packs=$sys/packs-iphoneos ;;
+    *) echo "usage: $0 [ipa|mac|catalyst]" >&2; exit 2 ;;
+esac
+if [ "$what" = mac ]; then export MACOSX_DEPLOYMENT_TARGET=26.0; fi
 tools/runtime.sh host
-[ -d $sys/root ] || image/build.sh
-[ $packs/native.idx -nt $sys/root/meta.db ] || PLATFORMS="macosx:14.0 iphoneos:26.0" tools/repack.sh $sys
-if [ ! $sys/android.lxar -nt $packs/native.idx ]; then
-    cc -O2 -Wall -o $sys/mkarchive tools/mkarchive.c app/Archive.c -lcompression
-    $sys/mkarchive $sys/root $sys/android.lxar
+# A matched archive and pack set can also be reused from an image build.
+if [ -d "$sys/root" ] || [ ! -s "$sys/android.lxar" ] || [ ! -s "$packs/native.idx" ]; then
+    [ -d "$sys/root" ] || image/build.sh
+    [ "$packs/native.idx" -nt "$sys/root/meta.db" ] || PLATFORMS="macosx:14.0 iphoneos:26.0" tools/repack.sh "$sys"
+    if [ ! "$sys/android.lxar" -nt "$packs/native.idx" ]; then
+        cc -O2 -Wall -o "$sys/mkarchive" tools/mkarchive.c app/Archive.c -lcompression
+        "$sys/mkarchive" "$sys/root" "$sys/android.lxar"
+    fi
 fi
 [ -f build/gpu/$platform/libvulkan_kosmickrisp.dylib ] || tools/gpu/build.sh $platform
 if [ "$what" = mac ]; then
+    exec tools/mac.sh
+elif [ "$what" = catalyst ]; then
     xcodebuild -project Androidios.xcodeproj -scheme Androidios -destination 'generic/platform=macOS,variant=Mac Catalyst' -configuration Release \
         -derivedDataPath build/xcode CODE_SIGN_IDENTITY=- ENABLE_HARDENED_RUNTIME=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build -quiet
     echo "build/xcode/Build/Products/Release-maccatalyst/Androidios.app"

@@ -1,3 +1,4 @@
+#include <TargetConditionals.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 #include <mach/mach.h>
 #include "debug.h"
 #include "kernel/calls.h"
+#include "kernel/elf.h"
 #include "kernel/errno.h"
 #include "kernel/task.h"
 #include "kernel/vdso.h"
@@ -53,9 +55,11 @@ struct nmem {
     page_t pend, pend_end;                 // reserved by find_hole, not mapped yet
     page_t brk, brk_end;                   // stays reserved while unmapped
     struct module *mods; size_t nmods, modcap;
+    _Atomic uint16_t mod_hint[64];         // by address: where in mods it was last found
     struct paper { page_t start, end; } *paper; size_t npaper;
     page_t slot, slot_end;                 // the range of the pool below that it has; stays reserved while unmapped
     struct { const struct np_mod *mod; page_t start; pages_t pages; } expect;   // the next library
+    bool makes_code;                       // in what it writes
     page_t tail, tail_end;                 // was reserved for its alignment, but on paper only
 };
 
@@ -118,6 +122,7 @@ static bool code_is(page_t start, page_t end, const struct np_mod *mod, uint64_t
 }
 static void code_add(page_t start, page_t end, const struct np_mod *mod, uint64_t base) {
     if (start == end) return;
+    if (ncodes == codes_cap) die("too many pieces of code");
     INSERT(codes, ncodes, codes_cap, (struct code) {start, end, mod, base, "", current ? current->tgid : 0});
     const size_t k = strlen(code_name);
     snprintf(codes[FIRST_AFTER(codes, ncodes, start)].name, sizeof codes->name, "%s", k > 39 ? code_name + k - 39 : code_name);
@@ -139,6 +144,11 @@ static int place_code(const struct np_mod *m, uint64_t base) {
     if (!code_map) {
         void *p = mmap(NULL, 1ull << (NATIVE_VA_BITS - NATIVE_PAGE_BITS), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         if (p == MAP_FAILED) die("no memory for the map of code");
+        // Growing it needs a new piece of the address space, just when that is full.
+        enum { MOST = 1 << 17 };
+        void *list = mmap(NULL, MOST * sizeof *codes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (list == MAP_FAILED) die("no memory for the list of code");
+        codes = list; codes_cap = MOST;
         __atomic_store_n(&code_map, p, __ATOMIC_RELEASE);
     }
     code_add(text, text_end, m, base); code_add(stubs, stubs_end, m, base);
@@ -155,6 +165,114 @@ static void code_forget(const struct np_mod *m, uint64_t base) {
     }
     for (size_t i = FIRST_AFTER(images, nimages, PAGE(base)); i < nimages && images[i].start <= PAGE(base); i++) images[i].mod = NULL;
     pthread_mutex_unlock(&code_lock);
+}
+
+// ---- room for data -------------------------------------------------------------
+//
+// iOS keeps 0x180000000 to 0xfc0000000 for the libraries all apps share, which take 7 GB
+// of it. The rest is empty, and a process may replace it in its own address space: 50 GB,
+// next to the 64 GB there are above the GPU's range. But iOS runs no code there. So it is
+// reserved as a whole, for nothing to get there by itself, and handed out from here for
+// what never is code: stacks, native heaps, files that are read.
+static struct free_room { page_t start, end; } *rooms;            // by address, never next to each other
+static size_t nrooms, rooms_cap;
+static page_t room_start, room_end;
+static pthread_mutex_t room_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void room_find(void) {
+    vm_address_t end = 0;
+#if TARGET_OS_IPHONE
+    const vm_address_t limit = 0xfc0000000;
+    vm_address_t region = 0x180000000;
+    vm_size_t len = 0;
+    for (;; region += len) {               // the one that goes on up to the limit
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &region, &len, VM_REGION_BASIC_INFO_64, (vm_region_info_t) &info, &count, &object) != KERN_SUCCESS || region >= limit) { len = 0; break; }
+        if (region + len == limit) break;
+    }
+    for (vm_address_t at = region; len && at < limit;) {
+        vm_size_t piece = 0;
+        natural_t depth = 8;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &at, &piece, &depth, (vm_region_info_t) &info, &count) != KERN_SUCCESS || at >= limit || !depth) break;
+        if (at + piece >= limit) {         // the last entry stands for what is empty
+            if (!info.protection && !info.max_protection && !info.pages_resident) end = at;
+            break;
+        }
+        at += piece;
+    }
+    end = (end + (256ull << 20) - 1) & ~((256ull << 20) - 1);
+    if (!end || end >= limit) { printk("SPACE: no room behind the shared libraries (%#llx+%#llx)\n", (unsigned long long) region, (unsigned long long) len); return; }
+    if (mmap((void *) end, limit - end, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        printk("SPACE: iOS keeps the room behind the shared libraries: %s\n", strerror(errno));
+        return;
+    }
+#else
+    const char *gb = getenv("LX_ROOM");    // to test it
+    if (!gb) return;
+    void *p = mmap(NULL, strtoull(gb, NULL, 0) << 30, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return;
+    end = (vm_address_t) p;
+    const vm_address_t limit = end + (strtoull(gb, NULL, 0) << 30);
+#endif
+    rooms_cap = 256;
+    if (!(rooms = malloc(rooms_cap * sizeof *rooms))) die("no memory for the list of rooms");
+    rooms[nrooms++] = (struct free_room) {PAGE(end), PAGE(limit)};
+    room_end = PAGE(limit);
+    __atomic_store_n(&room_start, PAGE(end), __ATOMIC_RELEASE);
+    printk("SPACE: %llu MB for data at %#llx\n", (unsigned long long) (limit - end) >> 20, (unsigned long long) end);
+}
+static void room_init(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, room_find); }
+static bool in_room(page_t page) { const page_t first = __atomic_load_n(&room_start, __ATOMIC_ACQUIRE); return first && page >= first && page < room_end; }
+
+// The free one at i without [start, end).
+static void room_cut(size_t i, page_t start, page_t end) {
+    const struct free_room r = rooms[i];
+    if (r.start < start && end < r.end) {
+        if (nrooms == rooms_cap) { rooms = realloc(rooms, (rooms_cap *= 2) * sizeof *rooms); if (!rooms) die("no memory for the list of rooms"); }
+        memmove(rooms + i + 1, rooms + i, (nrooms++ - i) * sizeof *rooms);
+        rooms[i].end = start; rooms[i + 1].start = end;
+    } else if (r.start < start) rooms[i].end = start;
+    else if (end < r.end) rooms[i].start = end;
+    else memmove(rooms + i, rooms + i + 1, (--nrooms - i) * sizeof *rooms);
+}
+static page_t room_take(pages_t pages) {
+    room_init();
+    if (!room_start) return BAD_PAGE;
+    page_t at = BAD_PAGE;
+    pthread_mutex_lock(&room_lock);
+    for (size_t i = 0; i < nrooms && at == BAD_PAGE; i++)
+        if (rooms[i].end - rooms[i].start >= pages) { at = rooms[i].start; room_cut(i, at, at + pages); }
+    pthread_mutex_unlock(&room_lock);
+    return at;
+}
+static bool room_claim(page_t start, page_t end) {
+    pthread_mutex_lock(&room_lock);
+    const size_t i = FIRST_AFTER(rooms, nrooms, start);
+    const bool free = i < nrooms && rooms[i].start <= start && rooms[i].end >= end;
+    if (free) room_cut(i, start, end);
+    pthread_mutex_unlock(&room_lock);
+    return free;
+}
+static void room_give(page_t start, page_t end, int line) {
+    remember((void *) ADDR(start), ADDR(end - start), line);
+    // Empty before another can get it.
+    if (mmap((void *) ADDR(start), ADDR(end - start), PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        printk("SPACE: cannot empty %#llx: %s\n", (unsigned long long) ADDR(start), strerror(errno));
+        return;
+    }
+    pthread_mutex_lock(&room_lock);
+    const size_t i = FIRST_AFTER(rooms, nrooms, start);
+    const bool before = i && rooms[i - 1].end == start, after = i < nrooms && rooms[i].start == end;
+    if (i < nrooms && rooms[i].start < end) die("room given back twice");
+    if (before && after) { rooms[i - 1].end = rooms[i].end; memmove(rooms + i, rooms + i + 1, (--nrooms - i) * sizeof *rooms); }
+    else if (before) rooms[i - 1].end = end;
+    else if (after) rooms[i].start = start;
+    else INSERT(rooms, nrooms, rooms_cap, (struct free_room) {start, end});
+    pthread_mutex_unlock(&room_lock);
 }
 
 // mmap with MAP_FIXED of everything in the range except code.
@@ -181,6 +299,7 @@ static bool in_image(struct nmem *nm, page_t start, page_t end) {
 }
 // Memory that is to be free again, except code and what keeps its place.
 static void host_free(page_t start, page_t end, int line) {
+    if (in_room(start)) { room_give(start, end, line); return; }
     bool code;
     for (page_t p = start, next; p < end; p = next) {
         next = code_piece(p, end, &code);
@@ -224,6 +343,11 @@ void nmem_code_counts(unsigned *all, unsigned *unused, uint64_t *bytes) {
     pthread_mutex_unlock(&code_lock);
 }
 
+// Only a guest whose two bionic allocators have a 40-bit Scudo region
+// table may use addresses above 512 GB for arbitrary native allocations.
+static unsigned allocator_bits = ANDROID_VA_BITS;
+void native_use_wide_allocator(void) { allocator_bits = NATIVE_VA_BITS; }
+
 // ---- ranges for Java heaps -----------------------------------------------------
 
 // Each process with Java needs 912 MB in one piece (image/art). Whatever is mapped
@@ -231,7 +355,13 @@ void nmem_code_counts(unsigned *all, unsigned *unused, uint64_t *bytes) {
 // have no such piece left, although half of them are free. These ranges are taken
 // at the start and only ever used for this.
 #define SLOT PAGE(912ull << 20)
-#define SLOTS 40
+// macOS can reserve these above the Android allocator's address range.
+// One UI alone starts more than 40 Java processes during provisioning.
+#if NATIVE_VA_BITS > ANDROID_VA_BITS
+#define SLOTS 128
+#else
+#define SLOTS 64
+#endif
 #define LARGE_SLOT PAGE(1168ull << 20)
 #define LARGEST_SLOT PAGE(1552ull << 20)
 static struct { page_t start; pages_t pages; struct nmem *owner; } slots[SLOTS + 24];    // the last ones for compilers, which take more
@@ -246,11 +376,13 @@ static uint64_t space_used(void) {
 }
 static void slots_init(void) {
     uint64_t left, largest;
+    room_init();
     nmem_space(&left, &largest);
     space_total = left + space_used();
     // The rest is for libraries, stacks, native heaps and graphics, up to 400 MB for
-    // each process with a range, and for the app itself and games.
-    const uint64_t each = ADDR(SLOT) + (400ull << 20), rest = 6ull << 30;
+    // each process with a range, and for the app itself and games. With the room for data
+    // it is less: One UI's have 230 libraries of 1 MB each.
+    const uint64_t each = ADDR(SLOT) + ((room_start ? 250ull : 400ull) << 20), rest = 6ull << 30;
     const unsigned want = left > rest ? (left - rest) / each : 0;
     while (nslots < SLOTS && nslots < want) {
         void *p = MAP_FAILED;
@@ -301,15 +433,17 @@ static void slot_drop(struct nmem *nm) {
     nm->slot = nm->slot_end = 0;
 }
 // The rest got too small: one range less.
-static bool slot_give_up(void) {
+static bool slot_give_up(bool low_only, uint64_t wanted) {
     pthread_mutex_lock(&slots_lock);
     unsigned i = nslots;
-    while (i && slots[i - 1].owner) i--;
+    // A native allocation below 512 GB cannot reuse an upper Java range.
+    // Releasing those on a failed allocation would exhaust the whole pool.
+    while (i && (slots[i - 1].owner || (low_only && (ADDR(slots[i - 1].start) >> allocator_bits)))) i--;
     const bool found = i--;
     if (found) {
         host_free(slots[i].start, slots[i].start + slots[i].pages, __LINE__);
         slots[i] = slots[--nslots];
-        printk("SPACE: %u ranges for Java heaps left\n", nslots);
+        printk("SPACE: %u ranges for Java heaps left, for %llu KB of %s\n", nslots, (unsigned long long) wanted >> 10, current ? current->comm : "-");
     }
     pthread_mutex_unlock(&slots_lock);
     return found;
@@ -319,8 +453,10 @@ static void keep_some_space(void) {
     static _Atomic unsigned calls;
     if (calls++ % 64 || !space_total) return;
     const uint64_t used = space_used();
-    if (used && used + (3ull << 29) > space_total) slot_give_up();
+    if (used && used + (3ull << 29) > space_total) slot_give_up(false, 0);
 }
+
+bool nmem_has_java(struct mem *mem) { return mem->nm && mem->nm->slot_end; }
 
 // Whether something should end before a process with Java starts, as the rest is
 // nearly full. Giving up a range instead would leave too few of them for good.
@@ -464,6 +600,7 @@ static void release_pending(struct nmem *nm) {
 }
 
 static bool host_reserve(page_t start, pages_t pages) {
+    if (in_room(start)) return room_claim(start, start + pages);
     vm_address_t a = ADDR(start);
     if (vm_map(mach_task_self(), &a, ADDR(pages), 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0, FALSE,
             VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) != KERN_SUCCESS) return false;
@@ -518,7 +655,7 @@ bool nmem_is_hole(struct mem *mem, page_t start, pages_t pages) {
 // from where the last search ended.
 static void *low_hole(uint64_t size) {
     static _Atomic vm_address_t hint = 1ull << 32;
-    const vm_address_t end = 1ull << ANDROID_VA_BITS, first = hint;
+    const vm_address_t end = 1ull << allocator_bits, first = hint;
     vm_address_t at = first, limit = end;
     for (;;) {
         vm_address_t next = at;
@@ -543,18 +680,22 @@ static void *low_hole(uint64_t size) {
 
 // What is left of the address space, which all processes share, in bytes.
 void nmem_space(uint64_t *left, uint64_t *largest) {
+    const uint64_t limit = 1ull << NATIVE_VA_BITS;
     *left = *largest = 0;
-    for (vm_address_t at = 1ull << 32; at < 1ull << NATIVE_VA_BITS;) {
+    for (vm_address_t at = 1ull << 32; at < limit;) {
         vm_address_t next = at;
         vm_size_t len = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t object = MACH_PORT_NULL;
         const bool last = vm_region_64(mach_task_self(), &next, &len, VM_REGION_BASIC_INFO_64, (vm_region_info_t) &info, &count, &object) != KERN_SUCCESS;
-        if (last || next > 1ull << NATIVE_VA_BITS) next = 1ull << NATIVE_VA_BITS;
-        *left += next - at;
-        if (next - at > *largest) *largest = next - at;
-        if (last) break;
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (last || next > limit) next = limit;
+        if (next > at) {
+            *left += next - at;
+            if (next - at > *largest) *largest = next - at;
+        }
+        if (next == limit) break;
         at = next + len;
     }
     pthread_mutex_lock(&slots_lock);
@@ -570,7 +711,10 @@ void nmem_space(uint64_t *left, uint64_t *largest) {
 // the end down. Only for memory that is written: signed code would stay in the range.
 static page_t hole_in_slot(struct nmem *nm, pages_t pages) {
     page_t end = nm->slot_end;
-    for (size_t i = vfind(nm, nm->slot_end); ; i--) {         // vmas from the last one down
+    size_t i = vfind(nm, nm->slot_end);
+    // The last one can go on behind the range: anonymous neighbours are one vma.
+    if (i < nm->n && nm->v[i].start < end) end = nm->v[i].start;
+    for (; ; i--) {                        // vmas from the last one down
         const struct vma *v = i ? &nm->v[i - 1] : NULL;
         const page_t from = v && v->end > nm->slot ? v->end : nm->slot;
         if (from < end) {
@@ -586,14 +730,16 @@ static page_t hole_in_slot(struct nmem *nm, pages_t pages) {
     }
 }
 
-page_t nmem_find_hole_for_data(struct mem *mem, pages_t pages) {
+// For what never is code. What is written right away can also go to the process's own range.
+page_t nmem_find_hole_for_data(struct mem *mem, pages_t pages, bool written) {
     struct nmem *nm = mem->nm;
     const pages_t host = HOST_ROUND(pages ? pages : 1);
-    const page_t own = nm->slot_end && ADDR(nm->slot_end) >> ANDROID_VA_BITS == 0 && host <= PAGE(16 << 20) ? hole_in_slot(nm, host) : BAD_PAGE;
-    if (own == BAD_PAGE) return nmem_find_hole(mem, pages);
+    page_t at = written && nm->slot_end && ADDR(nm->slot_end) >> allocator_bits == 0 && host <= PAGE(16 << 20) ? hole_in_slot(nm, host) : BAD_PAGE;
+    if (at == BAD_PAGE && host <= PAGE(1ull << 30) && !(written && nm->makes_code)) at = room_take(host);
+    if (at == BAD_PAGE) return nmem_find_hole(mem, pages);
     release_pending(nm);
-    nm->pend = own; nm->pend_end = own + host;
-    return own;
+    nm->pend = at; nm->pend_end = at + host;
+    return at;
 }
 
 page_t nmem_find_hole(struct mem *mem, pages_t pages) {
@@ -608,11 +754,11 @@ page_t nmem_find_hole(struct mem *mem, pages_t pages) {
     void *p;
     do {
         p = mmap(NULL, ADDR(pages), PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-        if (p == MAP_FAILED || ((uint64_t) p + ADDR(pages)) >> ANDROID_VA_BITS) {
+        if (p == MAP_FAILED || ((uint64_t) p + ADDR(pages)) >> allocator_bits) {
             if (p != MAP_FAILED) munmap(p, ADDR(pages));
             p = low_hole(ADDR(pages));
         }
-    } while (p == MAP_FAILED && pages < SLOT && slot_give_up());
+    } while (p == MAP_FAILED && pages < SLOT && slot_give_up(true, ADDR(pages)));
     if (p == MAP_FAILED) return BAD_PAGE;
     release_pending(nm);
     nm->pend = PAGE((uint64_t) p); nm->pend_end = nm->pend + pages;
@@ -621,7 +767,7 @@ page_t nmem_find_hole(struct mem *mem, pages_t pages) {
 }
 
 // Bionic's linker is about to load a library: it reserves memory for it. ElfReader::Load
-// has its object in x19, with the file and what of its header it read. The image of an
+// has its object in a register that calls preserve, with the file and what of its header it read. The image of an
 // earlier process with the same library is taken again then. *given is smaller than what was
 // asked for, which is up to 512 KB more for the alignment; the linker unmaps that part next.
 #define LINKER_ALIGN PAGE(256ull << 10)
@@ -630,12 +776,14 @@ page_t nmem_find_library(struct mem *mem, uint64_t object, pages_t pages, pages_
     struct vma *v = object % 8 ? NULL : vat(nm, PAGE(object));
     if (!v || !(v->flags & P_READ) || ADDR(v->end) < object + 0x140) return BAD_PAGE;
     const uint8_t *o = (const uint8_t *) object;
-    if (memcmp(o + 0x38, "\177ELF\2", 5) || *(const uint64_t *) (o + 0x28)) return BAD_PAGE;
+    if (memcmp(o + 0x38, "\177ELF\2", 5) || *(const uint64_t *) (o + 0x28) % NP_PAGE) return BAD_PAGE;
     const uint64_t size = *(const uint64_t *) (o + 0x138);
     if (!size || size % NP_PAGE || ADDR(pages) < size || ADDR(pages) > size + ADDR(2 * LINKER_ALIGN)) return BAD_PAGE;
     struct fd *fd = f_get_retain(*(const int *) (o + 0x20));
     if (!fd) return BAD_PAGE;
-    const struct np_mod *m = native_find(fd);
+    off_t at;
+    const struct np_mod *m = native_find_at(fd, *(const off_t *) (o + 0x28), &at);
+    if (at != *(const off_t *) (o + 0x28)) m = NULL;
     fd_close(fd);
     if (!m || m->stub_end > size) return BAD_PAGE;
     page_t start = image_take(nm, m, PAGE(size));
@@ -653,12 +801,23 @@ page_t nmem_find_library(struct mem *mem, uint64_t object, pages_t pages, pages_
     return start;
 }
 
+// One UI 9's linker aligns a library to 256 KB, and then moves it by a random number
+// of pages within what that leaves. iOS never lets go of code, so each of up to 16
+// places would be taken for good, in every process. ReserveWithAlignmentPadding has
+// that step, a page, in x27, next to the alignment (x23), its mask (x28), the size
+// (x20) and what it asks for (x21). With steps of the alignment there is one place.
+void nmem_steady_linker(struct cpu_state *cpu) {
+    const uint64_t align = ADDR(LINKER_ALIGN), *x = cpu->regs;
+    if (x[27] == NP_PAGE && x[23] == align && x[28] == -align && x[1] == x[21] &&
+            x[21] == ((x[20] + align - 1) & -align) + align - NP_PAGE) cpu->regs[27] = align;
+}
+
 page_t nmem_find_hole_for_file(struct mem *mem, struct fd *fd, pages_t pages, bool run) {
     const struct np_mod *m = native_find(fd);
     if (m && ADDR(HOST_ROUND(pages)) < m->text_end) m = NULL;    // reads the headers, say
     if (m && PAGE(m->stub_end) > pages) pages = PAGE(m->stub_end);
     pages = HOST_ROUND(pages);
-    if (!run) return nmem_find_hole(mem, pages);          // to read it, or by a linker that is not bionic's
+    if (!run) return m ? nmem_find_hole(mem, pages) : nmem_find_hole_for_data(mem, pages, false);   // by a linker that is not bionic's, or to read it
     page_t start = image_take(mem->nm, m, pages);
     if (start != BAD_PAGE) {
         release_pending(mem->nm);
@@ -668,6 +827,44 @@ page_t nmem_find_hole_for_file(struct mem *mem, struct fd *fd, pages_t pages, bo
     start = nmem_find_hole(mem, pages);
     if (m && start != BAD_PAGE) { mem->nm->expect.mod = m; mem->nm->expect.start = start; mem->nm->expect.pages = pages; }
     return start;
+}
+
+// Whether a loader would reserve this much for the file, of which only the headers are read.
+static bool spans(struct fd *fd, uint64_t size) {
+    struct stat st;
+    struct elf_header64 eh;
+    struct prg_header64 ph[32];
+    if (fd->real_fd < 0 || !fd->ops->pread || fstat(fd->real_fd, &st) || !S_ISREG(st.st_mode) || (uint64_t) st.st_size < size / 2) return false;
+    if (fd->ops->pread(fd, &eh, sizeof eh, 0) != sizeof eh || memcmp(&eh.magic, ELF_MAGIC, 4) || eh.bitness != ELF_64BIT || eh.type != ELF_DYNAMIC) return false;
+    if (eh.phent_size != sizeof *ph || !eh.phent_count || eh.phent_count > sizeof ph / sizeof *ph) return false;
+    if (fd->ops->pread(fd, ph, eh.phent_count * sizeof *ph, eh.prghead_off) != (ssize_t) (eh.phent_count * sizeof *ph)) return false;
+    uint64_t first = UINT64_MAX, last = 0;
+    for (int i = 0; i < eh.phent_count; i++) {
+        if (ph[i].type != PT_LOAD) continue;
+        if (ph[i].vaddr < first) first = ph[i].vaddr;
+        if (ph[i].vaddr + ph[i].memsize > last) last = ph[i].vaddr + ph[i].memsize;
+    }
+    return first < NP_PAGE && HOST_ROUND(PAGE(last + PAGE_SIZE - 1)) == HOST_ROUND(PAGE(size));
+}
+// ART loads a compiled file itself if the linker may not, as for the apps in an APEX: Google
+// Play services has 500 MB there. It has the file open when it reserves the memory for it.
+page_t nmem_find_open_file(struct mem *mem, pages_t pages) {
+    if (ADDR(pages) < 4ull << 20) return BAD_PAGE;           // a small one can stay behind
+    for (fd_t f = 0; ; f++) {
+        lock(&current->files->lock);
+        const bool over = (unsigned) f >= current->files->size;
+        unlock(&current->files->lock);
+        if (over) return BAD_PAGE;
+        struct fd *fd = f_get_retain(f);
+        if (!fd) continue;
+        page_t page = BAD_PAGE;
+        if (spans(fd, ADDR(pages))) {
+            const struct np_mod *m = native_find(fd);
+            if (m && PAGE(m->stub_end) <= pages) page = nmem_find_hole_for_file(mem, fd, pages, true);
+        }
+        fd_close(fd);
+        if (page != BAD_PAGE) return page;
+    }
 }
 
 void nmem_reserve_brk(struct mem *mem, page_t start, pages_t pages) {
@@ -729,7 +926,7 @@ void nmem_common_put(struct common *c) {
         struct common **p = &commons;
         while (*p != c) p = &(*p)->next;
         *p = c->next;
-        munmap((void *) ADDR(c->start), ADDR(c->pages));
+        host_free(c->start, c->start + c->pages, __LINE__);
         free(c);
     }
     pthread_mutex_unlock(&commons_lock);
@@ -776,8 +973,10 @@ page_t nmem_map_common(struct mem *mem, struct fd *fd, pages_t pages, off_t offs
             if (i == mem->nm->n || mem->nm->v[i].start >= c->start + pages) break;
         }
     if (!c && (c = calloc(1, sizeof *c))) {
-        void *p = mmap(NULL, ADDR(pages), PROT_READ, MAP_PRIVATE, fd->real_fd, offset);
-        if (p == MAP_FAILED || ((uint64_t) p + ADDR(pages)) >> ANDROID_VA_BITS) {
+        const page_t room = room_take(pages);
+        void *p = mmap(room == BAD_PAGE ? NULL : (void *) ADDR(room), ADDR(pages), PROT_READ, MAP_PRIVATE | (room == BAD_PAGE ? 0 : MAP_FIXED), fd->real_fd, offset);
+        if (room != BAD_PAGE) { if (p == MAP_FAILED) room_give(room, room + pages, __LINE__); }
+        else if (p == MAP_FAILED || ((uint64_t) p + ADDR(pages)) >> allocator_bits) {
             if (p != MAP_FAILED) munmap(p, ADDR(pages));
             p = low_hole(ADDR(pages));
             if (p != MAP_FAILED && mmap(p, ADDR(pages), PROT_READ, MAP_PRIVATE | MAP_FIXED, fd->real_fd, offset) == MAP_FAILED) {
@@ -1171,10 +1370,13 @@ static bool module_room(struct nmem *nm) {
 
 static void add_module(struct mem *mem, struct fd *fd, page_t start, pages_t pages, off_t offset) {
     struct nmem *nm = mem->nm;
-    const struct np_mod *m = native_find(fd);
+    off_t at;
+    const struct np_mod *m = native_find_at(fd, offset, &at);
     if (!m) return;
+    offset -= at;
     uint64_t base = ADDR(start) - offset + m->text_off - m->text_start;
     if (base + m->text_start < ADDR(start) || base + m->text_end > ADDR(start + pages)) return;
+    if (in_room(start)) { printk("CODE: %s is in the room for data\n", code_name); return; }
     if (!module_room(nm)) return;
     page_t s = PAGE(base + m->stub_start), e = PAGE(base + m->stub_end);
     if (s != e) {
@@ -1235,6 +1437,7 @@ bool nmem_can_publish(struct mem *mem, uint64_t addr, uint64_t size) {
 int nmem_publish(struct mem *mem, const struct np_mod *mod, uint64_t addr, uint64_t size) {
     struct nmem *nm = mem->nm;
     if (!plain_memory(mem, addr, size)) return _EFAULT;   // changed while it was signed
+    if (in_room(PAGE(addr))) { nm->makes_code = true; printk("CODE: made by %s (%d) in the room for data\n", current->comm, current->tgid); return _EACCES; }
     int err = nmem_set_flags(mem, PAGE(addr), PAGE(size), P_READ | P_EXEC);
     if (err < 0) return err;
     drop_modules(mem, addr, addr + size);  // published in smaller parts before
@@ -1255,8 +1458,9 @@ int nmem_map_file(struct mem *mem, struct fd *fd, page_t start, pages_t pages, o
     if (err < 0) return err;
     bool shared = flags & P_SHARED;
     if (any_code(start, start + pages)) {  // has to be that of this file
-        const struct np_mod *m = native_find(fd);
-        if (!m || (flags & P_WRITE) || shared || !code_is(start, start + pages, m, ADDR(start) - offset + m->text_off - m->text_start)) {
+        off_t at;
+        const struct np_mod *m = native_find_at(fd, offset, &at);
+        if (!m || (flags & P_WRITE) || shared || !code_is(start, start + pages, m, ADDR(start) - (offset - at) + m->text_off - m->text_start)) {
             in_the_way(mem, start, start + pages, __LINE__);
             host_put(start, start + pages, PROT_NONE, NOTHING);
             add(mem, start, pages, 0, P_ANONYMOUS);
@@ -1296,11 +1500,17 @@ bool nmem_one_piece(struct mem *mem, uint64_t a, uint64_t b) {
 bool nmem_module_at(struct mem *mem, uint64_t addr, const struct np_mod **mod, uint64_t *base) {
     struct nmem *nm = mem->nm;
     if (!nm) return false;
-    for (size_t i = 0; i < nm->nmods; i++) {
+    // Asked by signal handlers, hundreds of thousands of times.
+    _Atomic uint16_t *hint = &nm->mod_hint[addr >> 16 & 63];
+    size_t n = nm->nmods, first = atomic_load_explicit(hint, memory_order_relaxed);
+    for (size_t k = 0; k <= n; k++) {
+        size_t i = k ? k - 1 : first;
+        if (i >= n) continue;
         const struct np_mod *m = nm->mods[i].mod;
         uint64_t b = nm->mods[i].base;
         if ((addr >= b + m->text_start && addr < b + m->text_end) || (addr >= b + m->stub_start && addr < b + m->stub_end)) {
             *mod = m; *base = b;
+            if (k) atomic_store_explicit(hint, (uint16_t) i, memory_order_relaxed);
             return true;
         }
     }
@@ -1322,6 +1532,12 @@ uint32_t nmem_fix_insn(struct mem *mem, addr_t addr, uint32_t insn) {
 
 // ---- fork ------------------------------------------------------------------
 
+void nmem_copy_free(void *at, uint64_t size) {
+    const page_t start = PAGE((uint64_t) at);
+    if (in_room(start)) room_give(start, start + PAGE(size), __LINE__);
+    else munmap(at, size);
+}
+
 static int child_map(struct mem *dst, struct vma *v, page_t a, page_t b, const struct np_mod *mod, size_t text_offset) {
     struct data *d;
     size_t offset = v->offset + ADDR(a - v->start);
@@ -1338,16 +1554,21 @@ static int child_map(struct mem *dst, struct vma *v, page_t a, page_t b, const s
         d->identity = true;                // nothing to unmap
     } else {
         bool shared = v->flags & P_SHARED;
-        vm_address_t to = 0;
+        // A Java heap is one piece, for which there may be no other place.
+        const page_t room = room_take(b - a);
+        vm_address_t to = room == BAD_PAGE ? 0 : ADDR(room);
         vm_prot_t cur, max;
-        if (vm_remap(mach_task_self(), &to, ADDR(b - a), 0, VM_FLAGS_ANYWHERE, mach_task_self(), ADDR(a), !shared, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
+        if (vm_remap(mach_task_self(), &to, ADDR(b - a), 0, room == BAD_PAGE ? VM_FLAGS_ANYWHERE : VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                mach_task_self(), ADDR(a), !shared, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS) {
+            if (room != BAD_PAGE) room_give(room, room + (b - a), __LINE__);
             return _ENOMEM;
+        }
         host = (void *) to;
         // Guest protections are enforced by the page table from here on.
         if (!shared) mprotect(host, ADDR(b - a), PROT_READ | PROT_WRITE);
         else if (v->flags & P_RWX) mprotect(host, ADDR(b - a), host_prot(v->flags));
         d = new_data(a, b - a, 0);
-        if (!d) { munmap(host, ADDR(b - a)); return _ENOMEM; }
+        if (!d) { nmem_copy_free(host, ADDR(b - a)); return _ENOMEM; }
         d->data = (char *) host - offset;
         d->host_base = host;
         d->host_size = ADDR(b - a);

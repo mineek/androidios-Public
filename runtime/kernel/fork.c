@@ -4,6 +4,7 @@
 #include "debug.h"
 #include "kernel/task.h"
 #include "platform/guest_memory.h"
+#include "native/native_mem.h"
 #include "fs/fd.h"
 #include "kernel/calls.h"
 #include "native/native.h"
@@ -79,17 +80,20 @@ static struct tgroup *tgroup_copy(struct tgroup *old_group) {
     return group;
 }
 
+// On failure the task is gone.
 static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid_addr, addr_t tls_addr, addr_t ctid_addr) {
     task->vfork = NULL;
     if (stack != 0)
         CPU_SP(task->cpu) = stack;
 
     int err;
-    struct mm *mm = task->mm;
+    struct mm *mm = task->mm;              // the parent's; like the rest, its own from here on
     if (flags & CLONE_VM_) {
         mm_retain(mm);
     } else {
-        task_set_mm(task, mm_copy(mm));
+        struct mm *copy = mm_copy(mm);
+        if (!copy) { err = _ENOMEM; goto fail; }
+        task_set_mm(task, copy);
     }
 
     if (flags & CLONE_FILES_) {
@@ -147,7 +151,7 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
 #else
         err = task_set_thread_area(task, tls_addr);
         if (err < 0)
-            goto fail_free_sighand;
+            goto fail_in_group;
 #endif
     }
 
@@ -158,10 +162,10 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
     unlock(&pids_lock);
     if (flags & CLONE_CHILD_SETTID_)
         if (user_put_task(task, ctid_addr, child_tid))
-            goto fail_free_sighand;
+            goto fail_in_group;
     if (flags & CLONE_PARENT_SETTID_)
         if (user_put(ptid_addr, parent_tid))
-            goto fail_free_sighand;
+            goto fail_in_group;
     if (flags & CLONE_CHILD_CLEARTID_)
         task->clear_tid = ctid_addr;
     task->exit_signal = flags & CSIGNAL_;
@@ -172,14 +176,21 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
         ipc_capture_shm_inherit_thread(task);
     return 0;
 
-fail_free_sighand:
-    sighand_release(task->sighand);
+    // Its group is in the lists of its session and process group by now. Left there
+    // without its leader, the next signal to them would go to freed memory.
+fail_in_group:
+    task_discard_unstarted(task);
+    return err;
 fail_free_fs:
     fs_info_release(task->fs);
 fail_free_files:
     fdtable_release(task->files);
 fail_free_mem:
     mm_release(task->mm);
+fail:
+    lock(&pids_lock);
+    task_destroy(task);
+    unlock(&pids_lock);
     return err;
 }
 
@@ -223,7 +234,10 @@ static dword_t clone_task(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, 
         return _EINVAL;
 
     // Wait before publishing a partially initialized task or taking locks.
-    for (unsigned ms = 0; wait_for_thread_slot(current->uid, task_thread_count(), task_thread_limit, ms); ms += 10) {
+    const bool launch = !(flags & (CLONE_VM_ | CLONE_THREAD_)) && !current->uid && nmem_has_java(current->mem);
+    const unsigned class = thread_class(current->uid, atomic_load(&current->group->oom_score_adj), nmem_has_java(current->mem));
+    for (unsigned ms = 0; wait_for_thread_slot(class, task_thread_count(), task_thread_limit, ms) ||
+            (launch && wait_to_launch(task_thread_count(), task_thread_limit, ms)); ms += 10) {
         if (current->group->doing_group_exit) return _EAGAIN;
         usleep(10000);
     }
@@ -248,16 +262,9 @@ static dword_t clone_task(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, 
         unlock(&pids_lock);
     }
     int err = copy_task(task, flags, stack, ptid, tls, ctid);
-    if (err < 0) {
-        // FIXME: there is a window between task_create_ and task_destroy where
-        // some other thread could get a pointer to the task.
-        // FIXME: task_destroy doesn't free all aspects of the task, which
-        // could cause leaks
-        lock(&pids_lock);
-        task_destroy(task);
-        unlock(&pids_lock);
-        return err;
-    }
+    // FIXME: there is a window between task_create_ and task_destroy where
+    // some other thread could get a pointer to the task.
+    if (err < 0) return err;
     runtime_process_event(flags & CLONE_THREAD_ ? "clone_thread" : "clone_process",task->pid,flags);
     CPU_RETVAL(task->cpu) = 0;
     task->native_calls = stack ? NULL : native_calls_copy();

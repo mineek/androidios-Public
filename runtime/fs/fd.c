@@ -29,17 +29,18 @@ static struct fd_origin origins[4096];
 static lock_t origins_lock = LOCK_INITIALIZER;
 static uint64_t origin_serial;
 static atomic_uint created_descriptions, destroyed_descriptions, dropped_origins;
-static unsigned origin_slot(struct fd *fd) { return ((uintptr_t)fd >> 4) % 4096; }
+static unsigned origin_slot(struct fd *fd) { return (uint32_t)((uintptr_t)fd >> 4) * 2654435761u >> 20; }
+#define ORIGIN_PROBES 8   // an origin is this close to its slot or nowhere
 static void origin_create(struct fd *fd, const char *site) {
     lock(&origins_lock);
-    unsigned start=origin_slot(fd), slot=start;
-    do {
+    unsigned slot=origin_slot(fd);
+    for (int i=0; i<ORIGIN_PROBES; i++) {
         if (!origins[slot].fd) {
             origins[slot]=(struct fd_origin){fd,site,++origin_serial,current?current->pid:0,current?current->tgid:0};
             unlock(&origins_lock); return;
         }
         slot=(slot+1)%4096;
-    } while(slot!=start);
+    }
     atomic_fetch_add_explicit(&dropped_origins,1,memory_order_relaxed);
     unlock(&origins_lock);
 }
@@ -47,11 +48,11 @@ static struct fd_origin origin_get(struct fd *fd, bool remove) {
     struct fd_origin result={0};
     lock(&origins_lock);
     // A removed slot cannot terminate a lookup: slots are reused independently.
-    unsigned start=origin_slot(fd), slot=start;
-    do {
+    unsigned slot=origin_slot(fd);
+    for (int i=0; i<ORIGIN_PROBES; i++) {
         if (origins[slot].fd==fd) { result=origins[slot]; if(remove)origins[slot].fd=NULL; break; }
         slot=(slot+1)%4096;
-    } while(slot!=start);
+    }
     unlock(&origins_lock); return result;
 }
 // Failure-only observation of a pinned description. No new descriptor, mapping

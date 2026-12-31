@@ -114,12 +114,34 @@ static void start_resolver() {
 
 // ---- maps ------------------------------------------------------------------------------
 
-static const struct { uint32_t type, key, value, entries, flags; const char *path; } maps[] = {
+struct MapSpec { uint32_t type, key, value, entries, flags; const char *path; };
+static const MapSpec maps[] = {
 #include "bpf_maps.inc"
+    {1, 8, 8, 1024, 0, "/sys/fs/bpf/map_gpuMem_gpu_mem_total_map"},    // libmeminfo reads GPU usage by device and pid
     {1, 8, 32, 512, 0, "/sys/fs/bpf/map_gpuWork_gpu_work_map"}, {2, 4, 8, 1, 0, "/sys/fs/bpf/map_gpuWork_gpu_work_global_data"},    // gpuservice does not live without
 };
+// Additional .android_maps records from Android 17's tethering module.
+// Its NetworkStatsService opens these before system_server can finish booting.
+static const MapSpec maps17[] = {
+    {27, 0, 0, 4096, 0, "/sys/fs/bpf/netd_shared/map_netd_local_net_note_op_ringbuf"},
+    {27, 0, 0, 8192, 0, "/sys/fs/bpf/netd_shared/map_netd_loopback_access_ringbuf"},
+    {27, 0, 0, 32768, 0, "/sys/fs/bpf/netd_shared/map_netd_packet_trace_ringbuf"},
+    {1, 4, 1024, 900, 1, "/sys/fs/bpf/netd_shared/map_netd_uid_permission_chunk_map"},
+    {2, 4, 4, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_netd_pid_map"},
+    {11, 28, 1, 1000, 1, "/sys/fs/bpf/netd_shared/map_netd_local_net_uid_host_allowlist_map"},
+    {2, 4, 1, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_uid_migration_enabled_map"},
+    {2, 4, 1, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_permission_propagation_enabled_map"},
+    {9, 4, 4, 100, 0, "/sys/fs/bpf/netd_shared/map_netd_local_net_note_op_cache_map"},
+    {2, 4, 1, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_local_net_note_op_enabled_map"},
+    {2, 4, 8, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_local_net_cache_generation_id_map"},
+    {9, 12, 8, 100, 0, "/sys/fs/bpf/netd_shared/map_netd_loopback_access_cache_map"},
+    {2, 4, 1, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_loopback_access_metrics_enabled_map"},
+    {2, 4, 1, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_loopback_checks_enabled_map"},
+    {2, 4, 4, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_l4s_conn_counter"},
+    {2, 4, 1, 1, 0, "/sys/fs/bpf/netd_shared/map_netd_l4s_accecn_enabled_map"},
+};
 static void make_maps() {
-    for (auto &m : maps) {
+    auto create = [](const MapSpec &m) {
         bpf_attr a = {.map_type = m.type, .key_size = m.key, .value_size = m.value, .max_entries = m.entries, .map_flags = m.flags};
         strlcpy(a.map_name, strrchr(m.path, '/') + 1, sizeof a.map_name);
         const int fd = syscall(__NR_bpf, BPF_MAP_CREATE, &a, sizeof a);
@@ -127,7 +149,11 @@ static void make_maps() {
         p.pathname = (uintptr_t) m.path; p.bpf_fd = fd;
         if (fd < 0 || syscall(__NR_bpf, BPF_OBJ_PIN, &p, sizeof p)) LOG(ERROR, "no map %s: %s", m.path, strerror(errno));
         if (fd >= 0) close(fd);
-    }
+    };
+    for (const auto &m : maps) create(m);
+    char sdk[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.build.version.sdk", sdk);
+    if (atoi(sdk) >= 37) for (const auto &m : maps17) create(m);
     __system_property_set("bpf.progs_loaded", "1");
 }
 

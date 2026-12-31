@@ -14,10 +14,12 @@
 #include "fs/poll.h"
 #include "fs/real.h"
 #include "fs/errqueue.h"
+#include "fs/uevent.h"
 
-#include "fs/sockrestart.h"
 extern const struct fd_ops socket_fdops;
 
+#include "kernel/rest.h"
+#include "platform/guest_memory.h"
 // From kernel/calls.h - avoid circular include
 
 
@@ -71,6 +73,8 @@ static void poll_drain_notify(struct poll *poll) {
 }
 
 void poll_signal(struct poll *poll) { poll_notify(poll); }
+// Without a waiter there is nobody to tell: the next one looks first.
+static inline bool poll_has_audience(struct poll *poll) { return poll->waiters || poll->watched || poll->resting; }
 static void set_polling(struct poll *poll) {
     if (!current->sighand) return;
     lock(&current->sighand->lock);
@@ -104,6 +108,7 @@ struct poll *poll_create() {
         return ERR_PTR(error);
     }
     poll->waiters = 0;
+    poll->watched = false;
     list_init(&poll->epoll_link);
     poll->epoll_epoch = 0; poll->epoll_height = 0;
     poll->notify_pipe[0] = -1;
@@ -139,6 +144,12 @@ static inline bool poll_fd_is_real(struct poll_fd *pollfd) {
     mode_t_ type = pollfd->fd->type;
     return (pollfd->fd->ops->poll == realfs_poll || pollfd->fd->ops == &socket_fdops || pollfd->fd->ops == &epoll_fdops)
         && type != S_IFREG && type != S_IFDIR;
+}
+
+// Whether the host announces every change, so that only `look` needs checking.
+// Asking costs a system call or two, while the runtime's own files just look.
+static inline bool poll_fd_is_announced(struct poll_fd *pf) {
+    return poll_fd_is_real(pf) && pf->fd->ops != &epoll_fdops && !(pf->fd->ops == &socket_fdops && uevent_socket(pf->fd));
 }
 
 // does not do its own locking
@@ -217,6 +228,7 @@ int poll_add_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union po
     poll_fd->info = info;
     poll_fd->triggered_types = 0;
     poll_fd->oneshot_fired = false;
+    poll_fd->look = true;
 
     // Link first, then refresh the (shared) host registration to the union of
     // all registrations of this description in this poll.
@@ -235,7 +247,7 @@ int poll_add_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union po
     }
 
     err = 0;
-    poll_notify(poll);
+    if (poll_has_audience(poll)) poll_notify(poll);
 out:
     unlock(&poll->lock);
     unlock(&fd->poll_lock);
@@ -268,7 +280,7 @@ int poll_del_fd(struct poll *poll, struct fd *fd, int fd_no) {
     }
 
     err = 0;
-    poll_notify(poll);
+    if (poll_has_audience(poll)) poll_notify(poll);
 out:
     unlock(&poll->lock);
     unlock(&fd->poll_lock);
@@ -289,6 +301,7 @@ int poll_mod_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union po
     poll_fd->info = info;
     poll_fd->triggered_types = 0; // MOD re-evaluates current readiness, including ET oneshots
     poll_fd->oneshot_fired = false; // EPOLL_CTL_MOD re-arms a fired oneshot
+    poll_fd->look = true;
 
     if (poll_fd_is_real(poll_fd)) {
         err = poll_real_refresh(poll, fd);
@@ -299,7 +312,7 @@ int poll_mod_fd(struct poll *poll, struct fd *fd, int fd_no, int types, union po
     }
 
     err = 0;
-    poll_notify(poll);
+    if (poll_has_audience(poll)) poll_notify(poll);
 out:
     unlock(&poll->lock);
     unlock(&fd->poll_lock);
@@ -338,8 +351,12 @@ void poll_wakeup(struct fd *fd, int events) {
         }
         if (poll_fd->types & POLL_EDGETRIGGERED)
             poll_fd->triggered_types &= ~events;
-        poll_notify(poll);
+        poll_fd->look = true;
+        const bool tell = poll_has_audience(poll);
         unlock(&poll->lock);
+        // Not under the lock, which the woken thread needs at once. Our hold on
+        // fd->poll_lock keeps the registration and thus the poll.
+        if (tell) poll_notify(poll);
         // oneshot?
     }
     unlock(&fd->poll_lock);
@@ -351,8 +368,10 @@ static void poll_record_backend(struct poll *poll, struct real_poll_event *event
         if (!source || source->poll != poll) continue;
         struct poll_fd *pf;
         list_for_each_entry(&poll->poll_fds,pf,fds)
-            if (pf->fd == source->fd && (pf->types & POLL_EDGETRIGGERED))
-                pf->triggered_types &= ~rpe_events(&events[i]);
+            if (pf->fd == source->fd) {
+                pf->look = true;
+                if (pf->types & POLL_EDGETRIGGERED) pf->triggered_types &= ~rpe_events(&events[i]);
+            }
     }
 }
 
@@ -375,6 +394,7 @@ static void poll_observe_backend(struct poll *poll) {
 
 bool poll_has_ready(struct poll *poll) {
     lock(&poll->lock);
+    poll->watched = true;
     poll_observe_backend(poll);
     bool ready = false; struct poll_fd *pf;
     list_for_each_entry(&poll->poll_fds, pf, fds) {
@@ -387,7 +407,26 @@ bool poll_has_ready(struct poll *poll) {
     return ready;
 }
 
-int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struct timespec *timeout) {
+// Only asks who can tell without a system call.
+static bool poll_may_be_ready(struct poll *poll) {
+    struct poll_fd *pf;
+    list_for_each_entry(&poll->poll_fds, pf, fds) {
+        if (pf->oneshot_fired) continue;
+        if (poll_fd_is_announced(pf)) { if (pf->look) return true; continue; }
+        // A nested epoll asks its own backend. Leave that to the scan.
+        if (pf->fd->ops == &epoll_fdops) return true;
+        int types = pf->fd->ops->poll ? pf->fd->ops->poll(pf->fd) & (pf->types | POLL_HUP | POLL_ERR) : 0;
+        if (pf->types & POLL_EDGETRIGGERED) types &= ~pf->triggered_types;
+        if (types) return true;
+    }
+    return false;
+}
+
+int poll_wait(struct poll *poll, poll_callback_t callback, void *context, struct timespec *timeout) {
+    return poll_wait_or_rest(poll, callback, context, timeout, false);
+}
+int poll_wait_or_rest(struct poll *poll_, poll_callback_t callback, void *context, struct timespec *timeout, bool may_rest) {
+    unsigned quiet = 0;
     struct timespec deadline = {0};
     if (timeout) {
         if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return _EINVAL;
@@ -399,22 +438,35 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
             deadline.tv_sec = INT64_MAX; deadline.tv_nsec = 999999999;
         } else deadline.tv_nsec = nanos % 1000000000;
     }
+    const bool instant = timeout && !timeout->tv_sec && !timeout->tv_nsec;
     lock(&poll_->lock);
 
     poll_->waiters++;
+    poll_->resting = false;
 
     // Notifications cannot extend a finite call beyond its monotonic deadline.
     int res = 0;
     set_polling(poll_);
+    // Whether everything that the backend has to say is recorded.
+    bool observed = false;
+    struct poll_fd *poll_fd, *tmp;
+    struct list *last_delivered;
     while (true) {
-        poll_observe_backend(poll_);
+        // If nothing seems ready the thread will sleep in the backend, which
+        // then says what happened: one system call instead of two.
+        if (!observed && (instant || poll_may_be_ready(poll_))) { poll_observe_backend(poll_); observed = true; }
+        if (!observed) goto nothing;
         // check if any fds are ready
-        struct poll_fd *poll_fd, *tmp;
-        struct list *last_delivered = NULL;
+        last_delivered = NULL;
         list_for_each_entry_safe(&poll_->poll_fds, poll_fd, tmp, fds) {
             if (poll_fd->oneshot_fired)
                 continue;
             struct fd *fd = poll_fd->fd;
+            const bool announced = poll_fd_is_announced(poll_fd);
+            if (announced && !poll_fd->look)
+                continue;
+            // Before asking: what happens from here on is announced again.
+            poll_fd->look = false;
             int poll_types = 0;
             if (fd->ops->poll)
                 poll_types = fd->ops->poll(fd);
@@ -423,6 +475,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
                 poll_types &= ~poll_fd->triggered_types;
             }
             if (poll_types) {
+                poll_fd->look = true;      // a level stays until somebody finds it gone
                 // A bounded caller may reject this ready event because its
                 // batch is full. Do not consume edge/oneshot state until the
                 // event was actually accepted for delivery.
@@ -471,6 +524,7 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
             break;
         }
 
+nothing: ;
         bool signal_pending = false;
         if (current->sighand != NULL) {
             lock(&current->sighand->lock);
@@ -482,82 +536,58 @@ int poll_wait(struct poll *poll_, poll_callback_t callback, void *context, struc
             break;
         }
 
-        // wait for a ready notification
-        list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-            sockrestart_begin_listen_wait(poll_fd->fd);
+        if (current->group->doing_group_exit) { res = _EINTR; break; }
+
+        // Wait for a notification. Signals, the end of the process and changes of
+        // the clock notify, too. But a notification reaches only one waiter, so
+        // several of them look again soon; and all of them now and then.
+        struct timespec wait = {.tv_sec = poll_->waiters > 1 ? 1 : 10};
+        bool whole = true;                 // not cut short by the caller's timeout
+        bool rests = may_rest && poll_->waiters == 1 && task_may_rest();
+        if (rests && timeout) {            // not for a moment
+            struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+            rests = deadline.tv_sec - now.tv_sec > 3;
         }
+        // All were asked again after the first time.
+        if (rests && quiet >= 2) { poll_->resting = true; res = POLL_REST; break; }
+        // After four seconds; one, if there are nearly too many threads.
+        if (rests) wait = task_thread_count() > IOS_GUEST_THREADS * 3 / 4 ? (struct timespec) {.tv_nsec = 500000000} : (struct timespec) {.tv_sec = 2};
         unlock(&poll_->lock);
-        int err;
-        int saved_errno;
-        struct real_poll_event e[4];
-        // Preserve the existing signal/group-exit recheck cap. Compute the
-        // remaining budget on every wake, including notifications that did not
-        // produce readiness; do not reset or subtract nominal whole seconds.
-        struct timespec bounded_timeout = {.tv_sec = 1, .tv_nsec = 0};
-        struct timespec remaining;
-        struct timespec *wait_timeout = &bounded_timeout;
         if (timeout) {
             struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-            if (now.tv_sec > deadline.tv_sec ||
-                (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
-                lock(&poll_->lock);
-                list_for_each_entry(&poll_->poll_fds, poll_fd, fds) sockrestart_end_listen_wait(poll_fd->fd);
-                break;
-            }
-            remaining.tv_sec = deadline.tv_sec - now.tv_sec;
-            remaining.tv_nsec = deadline.tv_nsec - now.tv_nsec;
-            if (remaining.tv_nsec < 0) { remaining.tv_nsec += 1000000000; remaining.tv_sec--; }
-            if (remaining.tv_sec < 1) wait_timeout = &remaining;
+            struct timespec left = {.tv_sec = deadline.tv_sec - now.tv_sec, .tv_nsec = deadline.tv_nsec - now.tv_nsec};
+            if (left.tv_nsec < 0) { left.tv_nsec += 1000000000; left.tv_sec--; }
+            if (left.tv_sec < 0 || (!left.tv_sec && !left.tv_nsec)) { lock(&poll_->lock); break; }
+            if (left.tv_sec < wait.tv_sec) { wait = left; whole = false; }
         }
+        struct real_poll_event events[32];
+        enum { MOST = sizeof events / sizeof *events };
         current->blocking = true;
-        do {
-            err = real_poll_wait(&poll_->real, e, sizeof(e)/sizeof(e[0]), wait_timeout);
-            saved_errno = errno;  // save immediately before anything clobbers it
-        } while (saved_errno == EINTR && sockrestart_should_restart_listen_wait());
+        const int count = real_poll_wait(&poll_->real, events, MOST, &wait);
+        const int saved_errno = errno;     // save immediately before anything clobbers it
         current->blocking = false;
-        // Only update last_unblocked_ns when actual events were received.
-        // Timeout returns (err==0) don't count as real progress — the poll_wait
-        // loop is just cycling. This prevents the deadlock detector from being
-        // fooled by idle poll_wait loops during exit cleanup.
-        if (err > 0) {
-            struct timespec _ts;
-            clock_gettime(CLOCK_MONOTONIC, &_ts);
-            uint64_t now = (uint64_t)_ts.tv_sec * 1000000000ULL + _ts.tv_nsec;
+        if (count > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const uint64_t now = (uint64_t) ts.tv_sec * 1000000000ULL + ts.tv_nsec;
             current->last_unblocked_ns = now;
-            atomic_store_explicit(&current->group->last_progress_ns, now,
-                                  memory_order_relaxed);
-        }
-        // If we timed out from our bounded timeout, loop back to re-check
-        // fd readiness and signal pending.
-        if (err == 0 && wait_timeout == &bounded_timeout) {
-            lock(&poll_->lock);
-            list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-                sockrestart_end_listen_wait(poll_fd->fd);
-            }
-            // Check for group exit so blocking threads unblock promptly
-            if (current->group->doing_group_exit) {
-                res = _EINTR;
-                break;
-            }
-            // An idle Linux process is not an exited process. Leave group
-            // termination to Linux exit/signal semantics, never a poll timeout.
-            continue;
+            atomic_store_explicit(&current->group->last_progress_ns, now, memory_order_relaxed);
         }
         lock(&poll_->lock);
-        list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
-            sockrestart_end_listen_wait(poll_fd->fd);
-        }
-
-        if (err < 0) {
+        if (count < 0) {
+            // The runtime interrupts its threads for reasons of its own. Whether this
+            // was a signal for the guest, or its end, is looked at above.
+            if (saved_errno == EINTR) { observed = false; continue; }
             errno = saved_errno;
             res = errno_map();
             break;
         }
-        if (err == 0) continue; // recheck readiness, signals and actual deadline
-
-        poll_record_backend(poll_,e,err);
-
+        poll_record_backend(poll_, events, count);
         poll_drain_notify(poll_);
+        observed = count < MOST;
+        // Nothing for so long: ask all of them, should the host have forgotten one.
+        quiet = !count && whole ? quiet + 1 : 0;
+        if (!count && whole) list_for_each_entry(&poll_->poll_fds, poll_fd, fds) poll_fd->look = true;
     }
 
     set_polling(NULL);

@@ -9,7 +9,7 @@ mkdir -p build/system
 # What a device adds to the GSI: the vendor partition.
 tar -cf build/gsi/out/all.tar --uid 0 --gid 0 --exclude-from=build/gsi/out/replaced @build/gsi/out/root.tar -C image/overlay vendor
 tar -rf build/gsi/out/all.tar @build/aot.tar
-tar -rf build/gsi/out/all.tar --uid 0 --gid 0 -C build/java/root system/framework/ios-services.jar system/etc/classpaths/systemserverclasspath.pb vendor/overlay
+tar -rf build/gsi/out/all.tar --uid 0 --gid 0 -C build/java/root system/framework/ios-services.jar system/etc/classpaths/systemserverclasspath.pb vendor/overlay vendor/etc/ios/IosDesktop.apk
 tar -rf build/gsi/out/all.tar --uid 0 --gid 0 -C build/webview/root system/product/app/IosWebView
 tar -rf build/gsi/out/all.tar --uid 0 --gid 0 -C build/magisk vendor
 rm -rf build/system/root

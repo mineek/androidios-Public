@@ -19,13 +19,16 @@ page_t nmem_reserve_paper(struct mem *mem, pages_t pages);
 page_t nmem_reserve_start(struct mem *mem, pages_t pages, pages_t head);
 bool nmem_unmap_paper(struct mem *mem, page_t start, pages_t pages);
 page_t nmem_find_hole(struct mem *mem, pages_t pages);
-page_t nmem_find_hole_for_data(struct mem *mem, pages_t pages);
+page_t nmem_find_hole_for_data(struct mem *mem, pages_t pages, bool written);
 // Writes to the log what happened to an address.
 void nmem_history(uint64_t at);
 void nmem_space(uint64_t *left, uint64_t *largest);
 bool nmem_tight(uint64_t len);
+bool nmem_has_java(struct mem *mem);    // it has the range of a Java heap
 void nmem_code_counts(unsigned *all, unsigned *unused, uint64_t *bytes);
 // For the linker, which has its object in x19. BAD_PAGE if it is not that.
+void nmem_steady_linker(struct cpu_state *cpu);
+void nmem_copy_free(void *at, uint64_t size);
 page_t nmem_find_library(struct mem *mem, uint64_t object, pages_t pages, pages_t *given);
 int nmem_map(struct mem *mem, page_t start, pages_t pages, void *memory, size_t offset, unsigned flags);
 int nmem_map_nothing(struct mem *mem, page_t start, pages_t pages, unsigned flags);
@@ -46,6 +49,8 @@ struct np_mod;
 bool nmem_can_publish(struct mem *mem, uint64_t addr, uint64_t size);
 int nmem_publish(struct mem *mem, const struct np_mod *mod, uint64_t addr, uint64_t size);
 // A hole for an ELF image, with room for its stubs if it is precompiled.
+// For a loader other than the linker, by the file it has open. BAD_PAGE if there is none.
+page_t nmem_find_open_file(struct mem *mem, pages_t pages);
 page_t nmem_find_hole_for_file(struct mem *mem, struct fd *fd, pages_t pages, bool run);
 // Keep [start, start+pages) for brk to grow into.
 void nmem_reserve_brk(struct mem *mem, page_t start, pages_t pages);

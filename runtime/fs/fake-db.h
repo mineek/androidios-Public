@@ -2,6 +2,8 @@
 #define FS_FAKEFS_API_H
 
 #include <sqlite3.h>
+#include <stdatomic.h>
+#include <sys/types.h>
 #include "fs/fix_path.h"
 #include "misc.h"
 
@@ -39,6 +41,9 @@ struct fakefs_db {
     uint64_t generation;
     struct fakefs_path_cache_entry *path_cache;
     struct fakefs_inode_cache_entry *inode_cache;
+    struct fakefs_link_cache_entry *link_cache;
+    bool op_dirty, txn_dirty;   // the current operation, transaction has written something
+    _Atomic uint64_t names;     // advances whenever a path starts or stops naming a file
     uint64_t cache_hits, cache_misses;
     // Other processes (the FileProvider extension) may write the same
     // database: any change of meta.db or its WAL invalidates the caches.
@@ -74,12 +79,19 @@ struct ish_stat {
 
 typedef uint64_t inode_t;
 
+// Targets of symbolic links by inode, up to FAKEFS_LINK_MAX bytes. -1: not cached.
+#define FAKEFS_LINK_MAX 160
+ssize_t link_cache_find(struct fakefs_db *fs, inode_t inode, char *buf, size_t size);
+void link_cache_store(struct fakefs_db *fs, inode_t inode, const char *target, size_t len);
+
 inode_t path_get_inode(struct fakefs_db *fs, const char *path);
 bool path_read_stat(struct fakefs_db *fs, const char *path, struct ish_stat *stat, uint64_t *inode);
 inode_t path_create(struct fakefs_db *fs, const char *path, struct ish_stat *stat);
 
 bool inode_read_stat_if_exist(struct fakefs_db *fs, inode_t inode, struct ish_stat *stat);
 void inode_read_stat_or_die(struct fakefs_db *fs, inode_t inode, struct ish_stat *stat);
+// Delete an inode's stat if no path names it any more.
+void inode_cleanup(struct fakefs_db *fs, inode_t inode);
 void inode_write_stat(struct fakefs_db *fs, inode_t inode, struct ish_stat *stat);
 
 void path_link(struct fakefs_db *fs, const char *src, const char *dst);

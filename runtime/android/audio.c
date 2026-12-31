@@ -13,6 +13,8 @@ static _Atomic uint64_t played_when; static _Atomic unsigned device_latency, qua
 static lock_t audio_lock = LOCK_INITIALIZER;
 static cond_t room = COND_INITIALIZER;
 static bool have_device, have_mic;
+static _Atomic bool resting; static _Atomic uint64_t last_write, last_wake;
+static void (*wake_device)(void);
 
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 // As much as keeps a device busy that asks for this many frames at a time.
@@ -34,6 +36,9 @@ void audio_capture(const float *mono, unsigned frames) {
     captured = at + frames;
     notify(&room);
 }
+void audio_attach(void (*wake)(void)) { wake_device = wake; resting = true; have_device = true; }
+void audio_resting(bool is) { last_wake = 0; resting = is; }
+bool audio_idle(void) { return now() - last_write > 2000000000 && written == played; }
 // Without a device, time passes all the same.
 static void *timer(void *UNUSED(arg)) {
     for (uint64_t next = now(); !have_device; ) {
@@ -59,6 +64,10 @@ static int64_t play(addr_t from, uint64_t frames) {
     if (!have_device) pthread_once(&once, start);
     uint64_t done = 0;
     while (done < frames) {
+        const uint64_t t = now();
+        last_write = t;
+        // Again after a while: it may not have been possible, as during a call.
+        if (resting && t - last_wake > 500000000) { last_wake = t; wake_device(); }
         const uint64_t at = written, full = at - played, most = target();
         if (full >= most) {
             const int err = wait_room();

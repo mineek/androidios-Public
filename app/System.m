@@ -1,108 +1,15 @@
-#import <sqlite3.h>
-#include <fcntl.h>
-#include <sys/stat.h>
+#import "SystemImage.h"
 #import "Certificate.h"
 #import "Picker.h"
 #import "ScreenViewController.h"
 #import "System.h"
 #import "Web.h"
-#include "Archive.h"
 #include "Gsi.h"
+#include "platform/guest_memory.h"
+#include "platform/platform.h"
 
-static NSString *const custom = @"image";  // in root: the name of the image that it was installed from, if not the app's
 static void progress(double done) { dispatch_async(dispatch_get_main_queue(), ^{ [ScreenViewController.shared show:nil progress:done]; }); }
 static void say(NSString *text) { dispatch_async(dispatch_get_main_queue(), ^{ [ScreenViewController.shared show:text progress:-1]; }); }
-
-static BOOL sql(NSString *path, NSString *commands) {
-    sqlite3 *db = NULL;
-    char *problem = NULL;
-    const BOOL ok = sqlite3_open(path.fileSystemRepresentation, &db) == SQLITE_OK && sqlite3_exec(db, commands.UTF8String, NULL, NULL, &problem) == SQLITE_OK;
-    if (!ok) dprintf(666, "DATABASE: %s\n", problem ?: sqlite3_errmsg(db));
-    sqlite3_free(problem);
-    sqlite3_close(db);
-    return ok;
-}
-
-// The files of the app's own image that others need.
-static NSString *unpack_parts(NSString *archive, char *error, unsigned size) {
-    NSString *to = [NSTemporaryDirectory() stringByAppendingPathComponent:@"parts"];
-    [NSFileManager.defaultManager removeItemAtPath:to error:nil];
-    if (archive_unpack(archive.fileSystemRepresentation, to.fileSystemRepresentation, gsi_is_part, NULL, error, size)) return to;
-    [NSFileManager.defaultManager removeItemAtPath:to error:nil];
-    return nil;
-}
-
-// Unpacks the system image on the first launch, and when the app has a newer
-// one; what the user has, /data, moves over to that. The database remembers the
-// inode of its own file to notice copies; everything else in it stays valid.
-static NSString *install_root(NSString *root) {
-    NSFileManager *files = NSFileManager.defaultManager;
-    NSString *archive = [NSBundle.mainBundle pathForResource:@"android" ofType:@"lxar"], *index = [NSBundle.mainBundle pathForResource:@"native" ofType:@"idx"];
-    if (!archive || !index) return @"The app was built without a system image.";
-    struct archive_header h = {0};
-    const int fd = open(archive.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) { read(fd, &h, sizeof h); close(fd); }
-    NSData *version = [NSData dataWithBytes:&h length:sizeof h];
-    NSString *stamp = [root stringByAppendingPathComponent:@"version"];
-    const BOOL old = [files fileExistsAtPath:[root stringByAppendingPathComponent:@"meta.db"]];
-    if (old && [[NSData dataWithContentsOfFile:stamp] isEqual:version]) return nil;
-    say(old ? @"Updating Android" : @"Preparing Android");
-    if (old && [files fileExistsAtPath:[root stringByAppendingPathComponent:custom]]) {
-        // Another image stays, with the new app's parts.
-        char error[300] = "";
-        NSString *parts = unpack_parts(archive, error, sizeof error);
-        const BOOL ok = parts && gsi_update(root.fileSystemRepresentation, parts.fileSystemRepresentation, error, sizeof error);
-        if (parts) [files removeItemAtPath:parts error:nil];
-        if (ok) [version writeToFile:stamp atomically:YES];
-        return ok ? nil : @(error);
-    }
-
-    NSString *fresh = [root stringByAppendingString:@".new"];
-    // An update that was interrupted after /data had moved would lose it.
-    NSString *moved = [fresh stringByAppendingPathComponent:@"moved"];
-    NSData *unfinished = old ? [NSData dataWithContentsOfFile:moved] : nil, *newest = version;
-    if (unfinished) version = unfinished;
-    else {
-        [files removeItemAtPath:fresh error:nil];
-        [files createDirectoryAtPath:root.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        char error[256];
-        if (!archive_unpack(archive.fileSystemRepresentation, fresh.fileSystemRepresentation, NULL, progress, error, sizeof error)) {
-            const BOOL full = errno == ENOSPC;
-            [files removeItemAtPath:fresh error:nil];
-            return full ? @"There is not enough free space.\nAndroid needs about 4 GB." : @(error);
-        }
-        NSString *path = [fresh stringByAppendingPathComponent:@"meta.db"];
-        struct stat st;
-        if (stat(path.fileSystemRepresentation, &st) || !sql(path, [NSString stringWithFormat:@"update meta set db_inode = %llu", (unsigned long long) st.st_ino]))
-            return @"The system image is damaged.";
-        if (old) {
-            // Paths are stored as they are, without an ending zero; '0' follows '/'.
-            NSString *from = [root stringByAppendingPathComponent:@"meta.db"];
-            NSString *commands = [NSString stringWithFormat:@"attach '%@' as o; begin;"
-                "create temp table shift as select (select max(inode) from main.stats) as n;"
-                "delete from main.paths where path = cast('/data' as blob) or (path >= cast('/data/' as blob) and path < cast('/data0' as blob));"
-                "create temp table mine as select path, inode from o.paths where path = cast('/data' as blob) or (path >= cast('/data/' as blob) and path < cast('/data0' as blob));"
-                "insert into main.stats select inode + (select n from shift), stat from o.stats where inode in (select inode from mine);"
-                "insert into main.paths select path, inode + (select n from shift) from mine; commit;", [from stringByReplacingOccurrencesOfString:@"'" withString:@"''"]];
-            if (!sql(path, commands)) return @"Your data could not be taken over.\nInstall the previous version of the app again.";
-            [version writeToFile:moved atomically:YES];
-        }
-        [[NSURL fileURLWithPath:fresh] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
-    }
-    if (old) {
-        char problem[300] = "";
-        if (gsi_is_rooted(root.fileSystemRepresentation) && !gsi_root(fresh.fileSystemRepresentation, true, problem, sizeof problem)) return @(problem);
-        NSString *mine = [root stringByAppendingPathComponent:@"data/data"], *theirs = [fresh stringByAppendingPathComponent:@"data/data"];
-        if ([files fileExistsAtPath:mine]) {
-            [files removeItemAtPath:theirs error:nil];
-            if (rename(mine.fileSystemRepresentation, theirs.fileSystemRepresentation)) return @"Your data could not be moved.";
-        }
-        [files removeItemAtPath:root error:nil];
-    }
-    [version writeToFile:[fresh stringByAppendingPathComponent:@"version"] atomically:YES];
-    if (rename(fresh.fileSystemRepresentation, root.fileSystemRepresentation)) return @"The system folder could not be created.";
-    return [version isEqual:newest] ? nil : install_root(root);
-}
 
 // ---- what is asked for ---------------------------------------------------------
 // While Android runs, its files are in use. So an image is installed next to it, and a file says what to do at the next start.
@@ -155,7 +62,14 @@ static NSString *do_root(void) {
 static System *shown;                      // the menu that is open
 static NSString *const reducedResolutionKey = @"ReducedResolution";
 
-+ (BOOL)reducedResolution { return [NSUserDefaults.standardUserDefaults boolForKey:reducedResolutionKey]; }
++ (BOOL)reducedResolution {
+    // Keep an explicit choice. On a 14 Pro, lower the cost of each frame
+    // without setting a lower refresh rate for Android.
+    NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:reducedResolutionKey];
+    if (saved) return saved.boolValue;
+    UIScreen *screen = ScreenViewController.shared.view.window.windowScene.screen;
+    return screen.maximumFramesPerSecond > 60 && small_device(platform_app_memory());
+}
 
 + (NSString *)root {
     return [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:getenv("LX_TEST_ROOT") ? @"test" : @"android"];
@@ -175,7 +89,7 @@ static NSString *const reducedResolutionKey = @"ReducedResolution";
         NSString *problem = [self install:[NSURL fileURLWithPath:[documents stringByAppendingPathComponent:@(ask)]] progress:nil];
         if (problem) return problem;
     }
-    NSString *problem = do_pending() ?: install_root(self.root) ?: do_root();
+    NSString *problem = do_pending() ?: prepareSystem(self.root, say, progress) ?: do_root();
     dprintf(666, "SYSTEM: %s, %s\n", problem ? problem.UTF8String : "ready", gsi_is_rooted(self.root.fileSystemRepresentation) ? "rooted" : "not rooted");
     return problem;
 }
@@ -208,7 +122,7 @@ static NSString *const reducedResolutionKey = @"ReducedResolution";
 - (void)mark:(NSString *)what { [NSData.data writeToFile:beside(what) atomically:YES]; [self restart]; }
 
 - (void)menu {
-    NSString *image = [NSString stringWithContentsOfFile:[System.root stringByAppendingPathComponent:custom] encoding:NSUTF8StringEncoding error:nil];
+    NSString *image = [NSString stringWithContentsOfFile:[System.root stringByAppendingPathComponent:imageNameFile] encoding:NSUTF8StringEncoding error:nil];
     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Android System" message:image ? [@"Installed: " stringByAppendingString:image] : @"Installed: Android 16, from the app"
         preferredStyle:UIAlertControllerStyleAlert];
     [menu addAction:[UIAlertAction actionWithTitle:@"Display Performance…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
@@ -234,7 +148,7 @@ static NSString *const reducedResolutionKey = @"ReducedResolution";
 - (void)displayOptions {
     const BOOL reduced = System.reducedResolution;
     UIAlertController *options = [UIAlertController alertControllerWithTitle:reduced ? @"Performance Mode" : @"Native Resolution"
-        message:@"Performance mode draws 44% fewer pixels and limits refresh to 60 Hz. Text may look softer. Native resolution uses the full display."
+        message:@"Both modes request the full refresh rate, up to 120 Hz on iPhone. Performance Mode draws 44% fewer pixels. Choose Native Resolution for sharper text."
         preferredStyle:UIAlertControllerStyleAlert];
     [options addAction:[UIAlertAction actionWithTitle:reduced ? @"Use Native Resolution" : @"Use Performance Mode"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
@@ -302,33 +216,13 @@ static NSString *const reducedResolutionKey = @"ReducedResolution";
 static __weak UIProgressView *install_bar;
 static void install_progress(double done) { dispatch_async(dispatch_get_main_queue(), ^{ install_bar.progress = done; }); }
 + (NSString *)install:(NSURL *)file progress:(UIProgressView *)bar {
-    NSFileManager *files = NSFileManager.defaultManager;
-    NSString *to = beside(@".install"), *archive = [NSBundle.mainBundle pathForResource:@"android" ofType:@"lxar"];
-    char error[300] = "", *const why = error;
     install_bar = bar;
-    [files removeItemAtPath:to error:nil];
-    [files createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *parts = unpack_parts(archive, error, sizeof error);
-    __block BOOL ok = NO; NSError *unreadable = nil;
-    if (parts) [[NSFileCoordinator new] coordinateReadingItemAtURL:file options:NSFileCoordinatorReadingWithoutChanges error:&unreadable byAccessor:^(NSURL *url) {
-        ok = gsi_install(url.fileSystemRepresentation, parts.fileSystemRepresentation, to.fileSystemRepresentation, NSTemporaryDirectory().fileSystemRepresentation, install_progress, why, 300);
-    }];
-    if (parts) [files removeItemAtPath:parts error:nil];
-    dprintf(666, "SYSTEM: %s: %s\n", file.lastPathComponent.UTF8String, ok ? "ok" : unreadable ? unreadable.localizedDescription.UTF8String : error);
-    if (ok) {
-        struct archive_header h = {0};
-        const int fd = open(archive.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) { read(fd, &h, sizeof h); close(fd); }
-        [[NSData dataWithBytes:&h length:sizeof h] writeToFile:[to stringByAppendingPathComponent:@"version"] atomically:YES];
-        NSString *name = file.lastPathComponent;
-        while ([@[@"img", @"7z", @"zip", @"xz", @"gz"] containsObject:name.pathExtension.lowercaseString]) name = name.stringByDeletingPathExtension;
-        [name writeToFile:[to stringByAppendingPathComponent:custom] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        [[NSURL fileURLWithPath:to] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
-        [files removeItemAtPath:beside(next) error:nil];
-        if (!rename(to.fileSystemRepresentation, beside(next).fileSystemRepresentation)) return nil;
-        snprintf(error, sizeof error, "The system folder could not be created.");
-    }
-    [files removeItemAtPath:to error:nil];
-    return unreadable ? unreadable.localizedDescription : @(error);
+    NSString *to = beside(@".install");
+    NSString *problem = importSystem(file, to, install_progress);
+    if (problem) return problem;
+    [NSFileManager.defaultManager removeItemAtPath:beside(next) error:nil];
+    if (!rename(to.fileSystemRepresentation, beside(next).fileSystemRepresentation)) return nil;
+    [NSFileManager.defaultManager removeItemAtPath:to error:nil];
+    return @"The system folder could not be created.";
 }
 @end

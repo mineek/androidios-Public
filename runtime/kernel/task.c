@@ -7,6 +7,7 @@
 #include "kernel/seccomp.h"
 #include "kernel/calls.h"
 #include "kernel/task.h"
+#include "fs/poll.h"
 #include "kernel/guest_profile.h"
 #include "kernel/memory.h"
 #include "asbestos/asbestos.h"
@@ -14,9 +15,11 @@
 #include "kernel/ipc.h"
 #include "emu/tlb.h"
 #include "native/native.h"
+#include "native/native_mem.h"
 #include "emu/interrupt.h"
 #include "platform/platform.h"
 #include "platform/guest_memory.h"
+#include "kernel/rest.h"
 #include "fs/fd.h"
 
 __thread struct task *current;
@@ -278,6 +281,7 @@ struct task *task_create_(struct task *parent) {
     task->sockrestart = (struct task_sockrestart) {};
     list_init(&task->sockrestart.listen);
 
+    atomic_init(&task->parker.state, PARK_EMPTY);
     task->waiting_cond = NULL;
     task->waiting_lock = NULL;
     lock_init(&task->waiting_cond_lock);
@@ -422,6 +426,7 @@ static void run_guest(void) {
         if (self->mem == NULL) {
             pthread_exit(NULL);
         }
+        if (self->rest_fd || self->rest_futex) task_rest();
         bool stepping = false;
         if (self->mem->nm && !cpu->single_step && native_page_kind(cpu->pc)) {
             // Runs directly on this thread; no lock, no translation.
@@ -493,6 +498,7 @@ static void *task_thread(void *vtask) {
     if (current->priority_set) { lock(&pids_lock); current->thread = pthread_self(); task_apply_priority(current); unlock(&pids_lock); }
     native_calls_adopt(current->native_calls, &current->cpu);
     current->native_calls = NULL;
+    task_rested();
     run_guest();
     pthread_cleanup_pop(1);
     die("task_thread returned"); // above function call should never return
@@ -550,13 +556,35 @@ void task_discard_unstarted(struct task *task) {
     unlock(&pids_lock);
 }
 
+void tasks_clock_jumped(void) {
+    lock(&pids_lock);
+    for (unsigned pid = next_task_pid_locked(1); pid; pid = next_task_pid_locked(pid + 1)) {
+        struct task *task = pid_get_task(pid);
+        if (!task || task->exiting || !task->sighand) continue;
+        unpark(&task->parker);
+        task_wake_rested(task);           // its timer may have stood still
+        lock(&task->sighand->lock);
+        if (task->polling) poll_signal(task->polling);
+        unlock(&task->sighand->lock);
+    }
+    unlock(&pids_lock);
+}
+
+// Beyond the guest's limit, if need be: it is a thread that exists.
+bool task_resume_thread(struct task *task) {
+    atomic_fetch_add(&guest_threads, 1);
+    if (!pthread_create(&task->thread, &task_thread_attr, task_thread, task)) return true;
+    atomic_fetch_sub(&guest_threads, 1);
+    return false;
+}
+
 int task_start(struct task *task) {
     native_offload_freeze_registry();
     // Reserve a slot before pthread_create: the new thread can even finish
     // before it returns. On failure release the slot here instead.
     unsigned before = atomic_fetch_add(&guest_threads, 1);
-    const unsigned reserve = system_thread_reserve(task->uid);
-    int err = before + reserve >= task_thread_limit ? EAGAIN :
+    const unsigned class = thread_class(task->uid, atomic_load(&task->group->oom_score_adj), nmem_has_java(task->mem));
+    int err = before >= thread_cap(class, task_thread_limit) ? EAGAIN :
         pthread_create(&task->thread, &task_thread_attr, task_thread, task);
     if (err != 0) {
         atomic_fetch_sub(&guest_threads, 1);

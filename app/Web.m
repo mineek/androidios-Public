@@ -664,6 +664,9 @@ void web_start(WEB_VIEW *view, double of, NSString *file) {
     // JavaScriptCore would reserve 4 GB of our addresses, which Android's processes need. Pages run elsewhere;
     // here it only takes their results apart.
     setenv("JSC_structureHeapSizeInKB", "131072", 1);
+    // Let JavaScriptCore create its allocator threads before Android's
+    // boot broadcasts can fill the host thread table. Stores stay per UID.
+    (void) WKWebsiteDataStore.nonPersistentDataStore;
     behind = view; scale = of; list = file;
     stores = [NSMutableDictionary dictionaryWithContentsOfFile:list] ?: [NSMutableDictionary new];
     sessions = [NSMutableDictionary new]; asked = [NSMutableDictionary new]; windows = [NSMutableDictionary new];

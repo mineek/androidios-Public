@@ -14,9 +14,16 @@ struct audio_time { uint64_t played, when; uint32_t latency, pad; };       // fr
 
 #ifndef GFX_GUEST
 #include <stddef.h>
+#include <stdbool.h>
 uint64_t audio_call(const uint64_t *regs);
 // The app's side, called by its audio thread.
 void audio_render(float *stereo, unsigned frames, uint64_t when, unsigned device_latency);
 void audio_capture(const float *mono, unsigned frames);
+// A device that runs costs a wakeup every few milliseconds, also for silence. So
+// the app stops it when audio_idle() and says so with audio_resting(true); wake is
+// then called, from any thread and maybe more than once, when there is a sound.
+void audio_attach(void (*wake)(void));
+bool audio_idle(void);
+void audio_resting(bool resting);
 #endif
 #endif

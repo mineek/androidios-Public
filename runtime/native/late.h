@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 struct np_mod;
 struct fd;
 
@@ -20,7 +21,7 @@ void late_init(const char *dir, late_signer sign);
 bool late_test(char *error, size_t error_size);
 // Translate the image in fd if that is useful and was not done. This can take
 // a while: call it without holding locks, before mapping the file as code.
-void late_prepare(struct fd *fd);
+void late_prepare(struct fd *fd, bool executable);
 // The dynamic loader has read the start of a library (832 bytes, which nothing
 // else reads). Debian aligns segments to 64K, for which the loader reserves
 // memory by itself, leaving no room for stubs; let it see 16K, the page size.
@@ -32,6 +33,10 @@ void late_fix_headers(void *start, size_t size);
 void late_library(struct fd *fd);
 // The result for the contents of an open file, or NULL.
 const struct np_mod *late_find(struct fd *fd);
+// The same for a library inside an APK that late_library() was given: by where in the file
+// something is mapped from. *start is where the library starts.
+void late_prepare_part(struct fd *fd, off_t offset);
+const struct np_mod *late_find_part(struct fd *fd, off_t offset, off_t *start);
 // For programs that generate code and know about this, which is box64 (see
 // rootfs/src/box64). System call CODE_SYSCALL, x0 is one of:
 #define CODE_SYSCALL 0x4c59

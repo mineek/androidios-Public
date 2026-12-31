@@ -47,6 +47,7 @@ struct img {
     const uint8_t *file; size_t size;
     const Elf64_Ehdr *eh; const Elf64_Phdr *ph; const Elf64_Shdr *sh;
     uint64_t text_va, text_end, text_off;  // page aligned slice
+    uint64_t rodata, rodata_end;
     uint32_t *text;                        // patched copy
     uint16_t *flags;                       // per word: FL_*
     struct buf stub; uint64_t stub_va;
@@ -82,6 +83,19 @@ static uint32_t enc_b(uint64_t from, uint64_t to) {
 // that nothing uses. To the runtime such a relay is a branch like any other.
 struct relay { uint32_t slot, to; };
 static bool within(uint64_t from, uint64_t to) { int64_t d = (int64_t) (to - from); return d >= -(1 << 27) && d < 1 << 27; }
+// Compiled by the original dex2oat, there is no NP_PADDING. But methods start at multiples
+// of 16 behind a word that says how far back in .rodata their description is, and before
+// that there are zeros. After a "ret" they can be no constant: its last word is not zero
+// where the compiler has a pool, as it makes such numbers without one.
+static bool art_gap(const struct img *m, size_t i, size_t n) {
+    size_t head = i | 3, last = i;
+    if (i < 4 || i % 4 == 3 || i % 4 == 0 || head + 1 >= n || (m->text_va & 15) || m->text[i]) return false;
+    while (last > i - i % 4 && !m->text[last - 1]) last--;
+    if (m->text[last - 1] != 0xd65f03c0) return false;                 // ret
+    for (size_t k = i; k < head; k++) if (m->text[k]) return false;
+    const uint64_t code = m->text_va + (head + 1) * 4, back = m->text[head];
+    return back < code && code - back >= m->rodata && code - back < m->rodata_end;
+}
 static void find_slots(struct img *m) {
     const size_t n = (m->text_end - m->text_va) / 4;
     bool fdes = false;
@@ -89,7 +103,7 @@ static void find_slots(struct img *m) {
     for (size_t i = 1; i < n; i++) {
         const uint32_t w = m->text[i], va = (uint32_t) (m->text_va + i * 4);
         if (!(m->flags[i] & FL_EXEC)) continue;
-        if (m->oat ? w != NP_PADDING : !fdes || (w != 0xd503201f && w != 0xd4200020) || va % 16 == 0 || (m->flags[i] & (FL_FDE | FL_REACH | FL_LEADER | FL_START))) continue;
+        if (m->oat ? w != NP_PADDING && (w || !art_gap(m, i, n)) : !fdes || (w != 0xd503201f && w != 0xd4200020) || va % 16 == 0 || (m->flags[i] & (FL_FDE | FL_REACH | FL_LEADER | FL_START))) continue;
         put(&m->slots, &va, 4);
     }
     m->slots_known = true;
@@ -515,6 +529,8 @@ static void fix_headers(Elf64_Phdr *ph, unsigned n, const struct np_mod *mod, ui
     int last = -1, stack = -1;
     for (unsigned i = 0; i < n; i++) {
         if (ph[i].p_type == PT_LOAD && ph[i].p_align > NP_PAGE) ph[i].p_align = NP_PAGE;
+        // What becomes read only has to end with a page, or bionic refuses the library. Then it stays writable.
+        if (ph[i].p_type == PT_GNU_RELRO && (ph[i].p_vaddr + ph[i].p_memsz) % NP_PAGE) ph[i].p_type = 0;                  // PT_NULL
         if (ph[i].p_type == PT_LOAD) last = i;
         if (ph[i].p_type == PT_GNU_STACK) stack = i;
     }
@@ -582,10 +598,28 @@ static const char *do_image(const char *path, uint8_t *file, size_t size, bool f
     image_end = (image_end + NP_PAGE - 1) & ~(uint64_t) (NP_PAGE - 1);
     m.stub_va = image_end;
     size_t bytes = m.text_end - m.text_va, n = bytes / 4;
-    uint32_t *orig = calloc(1, bytes);
-    memcpy(orig, file + m.text_off, m.text_off + bytes <= m.size ? bytes : m.size - m.text_off);
-    m.text = malloc(bytes); memcpy(m.text, orig, bytes);
+    // The input stays intact while the output is rewritten. Only copy the
+    // original when its last page needs zero padding or it is unaligned.
+    uint32_t *padded = NULL;
+    const uint32_t *orig = (const void *) (file + m.text_off);
+    if (m.text_off % 4 || bytes > m.size - m.text_off) {
+        padded = calloc(1, bytes);
+        if (!padded) { why = "no memory for text"; goto out; }
+        memcpy(padded, file + m.text_off, bytes < m.size - m.text_off ? bytes : m.size - m.text_off);
+        orig = padded;
+    }
     m.flags = calloc(n, sizeof *m.flags);
+#ifdef ELFPACK_LIBRARY
+    // A runtime translation has one image per pack. Write directly into
+    // that pack instead of duplicating hundreds of MB of Google app code.
+    pack.cap = bytes + NP_PAGE;
+    pack.p = malloc(pack.cap);
+    m.text = (void *) pack.p;
+#else
+    m.text = malloc(bytes);
+#endif
+    if (!m.text || !m.flags) { why = "no memory for translation"; goto cleanup; }
+    memcpy(m.text, orig, bytes);
     for (int i = 0; i < m.eh->e_shnum; i++) {
         const Elf64_Shdr *s = &m.sh[i];
         if ((s->sh_flags & SHF_EXECINSTR) && s->sh_type == SHT_PROGBITS && s->sh_size)
@@ -612,7 +646,6 @@ static const char *do_image(const char *path, uint8_t *file, size_t size, bool f
     for (int i = 0; i < m.eh->e_shnum; i++)
         if (!strcmp(names + m.sh[i].sh_name, ".eh_frame") && m.sh[i].sh_type != SHT_NOBITS) mark_fdes(&m, &m.sh[i]);
     if (m.eh->e_entry >= m.text_va && m.eh->e_entry < m.text_end) m.flags[(m.eh->e_entry - m.text_va) / 4] |= FL_LEADER;
-    mark_reachable(&m, orig, n);
 
     const char *leaf = strrchr(path, '/');
     bool oat = false;                      // compiled by ART: "blr x30" only calls its own code there
@@ -623,6 +656,10 @@ static const char *do_image(const char *path, uint8_t *file, size_t size, bool f
             oat = y[1].st_name < str->sh_size && !strcmp((char *) file + str->sh_offset + y[1].st_name, "oatdata");
         }
     m.oat = oat;
+    for (int i = 0; i < m.eh->e_shnum; i++)
+        if (!strcmp(names + m.sh[i].sh_name, ".rodata")) { m.rodata = m.sh[i].sh_addr; m.rodata_end = m.rodata + m.sh[i].sh_size; }
+    // ART has explicit padding slots and never uses the data heuristic.
+    if (!oat) mark_reachable(&m, orig, n);
     bool ldso = !strncmp(leaf ? leaf + 1 : path, "ld-linux", 8);
     if (ldso) mod.flags |= NP_MOD_LDSO;
     for (size_t i = 0; i < m.plain.n / 4; i++) mark_exits(&m, orig, n, (((uint32_t *) m.plain.p)[i] - m.text_va) / 4);
@@ -648,7 +685,9 @@ static const char *do_image(const char *path, uint8_t *file, size_t size, bool f
     failed = false;
     for (size_t i = 0; i < n; i++) {
         uint64_t value;
-        if (!(m.flags[i] & FL_EXEC)) continue;
+        // All indirect branch, return and special call forms in classify()
+        // start with 0xd6. Avoid decoding every word to build the masks.
+        if (orig[i] >> 24 != 0xd6 || !(m.flags[i] & FL_EXEC)) continue;
         if (orig[i] == 0xd63f0240 || (orig[i] == 0xd63f03c0 && !oat)) mod.check_mask |= 1u << 16;
         bool ret = orig[i] == 0xd65f03c0 && (m.flags[i] & FL_EXIT);
         if (!ret && (classify(orig[i], a64_decode(orig[i]), &value) != K_BRANCH || local_jump(orig, i))) continue;
@@ -658,7 +697,8 @@ static const char *do_image(const char *path, uint8_t *file, size_t size, bool f
     for (unsigned r = 0; r < 31; r++) if (mod.check_mask & 1u << r) emit_branch_stub(&m, r, true);
     for (unsigned r = 0; r < 31; r++) if (mod.leave_mask & 1u << r) emit_branch_stub(&m, r, false);
     for (size_t i = 0; i < n && !failed; i++) {
-        if (!(m.flags[i] & FL_EXEC)) continue;
+        // ART output only needs the indirect branch/trap handling below.
+        if ((oat && orig[i] >> 24 != 0xd6) || !(m.flags[i] & FL_EXEC)) continue;
         uint32_t w = orig[i];
         struct a64 d = a64_decode(w);
         uint64_t value = 0, pc = m.text_va + i * 4;
@@ -746,7 +786,12 @@ static const char *do_image(const char *path, uint8_t *file, size_t size, bool f
         mod.stub_end = image_end + ((m.stub.n + NP_PAGE - 1) & ~(size_t) (NP_PAGE - 1));
         mod.pack = pack_no;
         mod.fix = fixes.n / sizeof(struct np_fix); mod.nfix = m.fix.n / sizeof(struct np_fix);
+#ifdef ELFPACK_LIBRARY
+        pack.n = bytes;  // already page aligned, starting at offset zero
+        mod.text_pack_off = 0;
+#else
         mod.text_pack_off = add_slice(m.text, bytes);
+#endif
         mod.stub_pack_off = m.stub.n ? add_slice(m.stub.p, m.stub.n) : 0;
         mod.site = sites.n / sizeof(struct np_site); mod.nsite = m.site.n / sizeof(struct np_site);
         qsort(m.plain.p, m.plain.n / 4, 4, by_u32);
@@ -758,7 +803,11 @@ static const char *do_image(const char *path, uint8_t *file, size_t size, bool f
         stats.files++;
         if (fix_align) fix_headers(ph, m.eh->e_phnum, &mod, room);
     }
-    free(orig); free(m.text); free(m.flags); free(m.stub.p); free(m.fix.p); free(m.site.p); free(m.plain.p); free(m.slots.p); free(m.relays.p);
+cleanup:
+#ifndef ELFPACK_LIBRARY
+    free(m.text);
+#endif
+    free(padded); free(m.flags); free(m.stub.p); free(m.fix.p); free(m.site.p); free(m.plain.p); free(m.slots.p); free(m.relays.p);
 out:
     return why;
 }

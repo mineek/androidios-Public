@@ -300,8 +300,8 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     if (native_available() && header.type == ELF_DYNAMIC && native_image_ok(ph, header.phent_count) &&
             (!interp_name || (interp_header.type == ELF_DYNAMIC && native_image_ok(interp_ph, interp_header.phent_count))))
     {
-        late_prepare(fd);
-        if (interp_fd) late_prepare(interp_fd);
+        late_prepare(fd, true);
+        if (interp_fd) late_prepare(interp_fd, true);
         nmem_init(&new_mm->mem);
     }
     native_calls_reset();

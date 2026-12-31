@@ -10,6 +10,8 @@ struct boot_config {
     const char *gpu;                       // libvulkan_kosmickrisp.dylib
     const char *socket_prefix;             // short host path for unix sockets
     bool reduced_resolution;
+    unsigned refresh_hz;
+    unsigned desktop_dpi;                  // 0: a phone
     void (*halted)(void);                  // Android was shut down
 };
 // Returns NULL or a description of what failed. The screen has to be known already.

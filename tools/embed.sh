@@ -7,6 +7,9 @@ app=$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH; fw=$TARGET_BUILD_DIR/$
 if [ ! -f "$sys/android.lxar" ] || [ ! -d "$packs" ]; then echo "error: run tools/build.sh first; it makes the image"; exit 1; fi
 mkdir -p "$fw" "$app"
 for f in "$sys/android.lxar" "$packs/native.idx"; do [ "$app/$(basename "$f")" -nt "$f" ] || cp -c "$f" "$app/"; done
+# Firmware parts of the user's own One UI image, from tools/oneui.sh. An app with them must stay private.
+one=$SRCROOT/build/oneui-$PLATFORM_NAME.lxar
+if [ -f "$one" ]; then [ "$app/oneui.lxar" -nt "$one" ] || cp -c "$one" "$app/oneui.lxar"; else rm -f "$app/oneui.lxar"; fi
 for p in "$packs"/pack*.dylib "$SRCROOT/build/gpu/$PLATFORM_NAME/libvulkan_kosmickrisp.dylib"; do
     to=$fw/$(basename "$p")
     [ "$to" -nt "$p" ] && continue

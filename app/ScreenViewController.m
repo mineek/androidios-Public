@@ -10,8 +10,6 @@
 #import "System.h"
 #import "Web.h"
 #include "Boot.h"
-#include "platform/guest_memory.h"
-#include "platform/platform.h"
 #include "android/graphics.h"
 #include "android/packages.h"
 #include "fs/lxdisplay.h"
@@ -26,11 +24,25 @@ static void halted(void) { dispatch_async(dispatch_get_main_queue(), ^{ exit(0);
 @interface Ticker : NSObject
 @property (nonatomic) unsigned hertz;
 @end
-@implementation Ticker
-- (void)tick:(CADisplayLink *)link { graphics_vsync(monotonic(link.timestamp)); }
+@implementation Ticker {
+    BOOL _timing;
+    unsigned _ticks;
+    CFTimeInterval _start;
+}
+- (void)tick:(CADisplayLink *)link {
+    graphics_vsync(monotonic(link.timestamp));
+    if (!_timing) return;
+    if (!_start) _start = link.timestamp;
+    else if (++_ticks == 240) {
+        dprintf(666, "DISPLAY: %.1f ticks/s\n", _ticks / (link.timestamp - _start));
+        _start = link.timestamp;
+        _ticks = 0;
+    }
+}
 - (void)run {
     @autoreleasepool {
         const float most = self.hertz;
+        _timing = getenv("LX_FRAME_TIMING") != NULL;
         CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
         link.preferredFrameRateRange = CAFrameRateRangeMake(MIN(most, 80), most, most);
         [link addToRunLoop:NSRunLoop.currentRunLoop forMode:NSRunLoopCommonModes];
@@ -46,7 +58,7 @@ static void halted(void) { dispatch_async(dispatch_get_main_queue(), ^{ exit(0);
     UILabel *_label;
     UIProgressView *_bar;
     UIActivityIndicatorView *_spinner;
-    BOOL _started, _menuFirst, _running;
+    BOOL _started, _menuFirst, _running, _reduced;
     unsigned _hertz;
     UIAlertController *_installing;
 }
@@ -116,8 +128,8 @@ static void halted(void) { dispatch_async(dispatch_get_main_queue(), ^{ exit(0);
 - (void)configureDisplay {
     // Apply the selection made in the pre-boot menu. Touches, WebKit and
     // Android density all use this same scale so the layout stays stable.
-    const BOOL reduced = System.reducedResolution;
-    if (reduced) _screen.contentScaleFactor *= 0.75;
+    _reduced = System.reducedResolution;
+    if (_reduced) _screen.contentScaleFactor *= 0.75;
     const CGSize p = _screen.pixels;
     const CGFloat scale = _screen.contentScaleFactor;
     // iPhones have 460 pixels per inch at a scale of 3, iPads 264 at 2.
@@ -125,7 +137,6 @@ static void halted(void) { dispatch_async(dispatch_get_main_queue(), ^{ exit(0);
     const unsigned dpi = scale * (pad ? 132 : 153.4);
     _hertz = (unsigned) self.view.window.windowScene.screen.maximumFramesPerSecond;
     if (!_hertz) _hertz = 60;
-    if (reduced || small_device(platform_app_memory())) _hertz = MIN(_hertz, 60);
     lx_configure(p.width, p.height, dpi * 120 / 160, _hertz * 1000, true);
     graphics_screen(p.width, p.height, dpi, _hertz * 1000);
 }
@@ -233,6 +244,8 @@ static void installed(void *arg, bool ok, const char *text) {
         int fd = open(log.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
         if (fd >= 0) { dup2(fd, 666); close(fd); }
         setenv("LX_LOG", "W", 0);
+        dprintf(666, "DISPLAY: %u Hz requested, %s resolution\n", self->_hertz,
+            self->_reduced ? "reduced" : "native");
 
         NSString *error = [System prepare], *root = System.root;
         if (!error) {
@@ -250,10 +263,14 @@ static void installed(void *arg, bool ok, const char *text) {
                 .index = [NSBundle.mainBundle pathForResource:@"native" ofType:@"idx"].fileSystemRepresentation,
                 .gpu = driver.fileSystemRepresentation,
                 .socket_prefix = [tmp stringByAppendingString:@"s"].fileSystemRepresentation,
-                .reduced_resolution = System.reducedResolution,
+                .reduced_resolution = self->_reduced,
+                .refresh_hz = self->_hertz,
                 .halted = halted,
             };
             [Certificate load:caches];
+            // One UI's EthernetTracker subscribes to route notifications at boot.
+            if ([NSFileManager.defaultManager fileExistsAtPath:[root stringByAppendingPathComponent:@"data/vendor/etc/vintf/manifest/ios-samsung.xml"]])
+                setenv("ISH_NETLINK_STUB", "1", 1);
             const char *failure = boot_android(&config);
             if (failure) error = @(failure);
             dprintf(666, "NATIVE STATUS: %s\n", boot_native_status());

@@ -13,6 +13,8 @@ struct poll {
     struct real_poll real;
     int notify_pipe[2];
     int waiters;
+    bool resting; // its waiter is without a host thread (kernel/rest.c)
+    bool watched; // something waits for the backend itself: another epoll, or poll(2)
     struct list epoll_link; // kernel epoll graph registry, not transient poll sets
     uint64_t epoll_epoch;
     unsigned epoll_height;
@@ -63,6 +65,10 @@ struct poll_fd {
     // poll_wakeup walks fd->poll_fds under fd->poll_lock, so the tty input
     // thread would race the free and crash. Written under poll->lock.
     bool oneshot_fired;
+    // The host tells when something happens on this one, and has since it was
+    // last found idle, or it was ready then. Without, there is no need to ask.
+    // Written under poll->lock.
+    bool look;
 
     // locked by containing struct fd
     struct poll *poll;
@@ -108,6 +114,9 @@ void poll_wakeup(struct fd *fd, int events);
 // Returns the number of times the callback returned 1, or negative for error.
 typedef int (*poll_callback_t)(void *context, int types, union poll_fd_info info);
 int poll_wait(struct poll *poll, poll_callback_t callback, void *context, struct timespec *timeout);
+// The same, but may return POLL_REST, with nothing consumed, after a while without events.
+enum { POLL_REST = -4096 };
+int poll_wait_or_rest(struct poll *poll, poll_callback_t callback, void *context, struct timespec *timeout, bool may_rest);
 // does not lock the poll because lock ordering, you must ensure no other
 // thread will add or remove fds from this poll
 void poll_destroy(struct poll *poll);

@@ -132,6 +132,16 @@ public:
         // effect of warming up Java security. Lazy apps still need it.
         if (lazyPreload) {
             JNIEnv* env = getJNIEnv();
+            // Android 17's SystemUI calls PerfettoTrace immediately. Its native
+            // methods are registered by ZygoteInit, even before an app starts.
+            if (access("/vendor/etc/vintf/manifest/ios-samsung.xml", F_OK) == 0) {
+                jclass init = env->FindClass("com/android/internal/os/ZygoteInit");
+                if (!init) return;
+                jmethodID preload = env->GetStaticMethodID(init, "preloadSharedLibraries", "()V");
+                if (!preload) return;
+                env->CallStaticVoidMethod(init, preload);
+                if (env->ExceptionCheck()) return;
+            }
             jclass provider = env->FindClass("android/security/keystore2/AndroidKeyStoreProvider");
             if (!provider) return;  // propagate the Java exception
             jmethodID install = env->GetStaticMethodID(provider, "install", "()V");

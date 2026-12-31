@@ -12,7 +12,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 top = os.path.dirname(os.path.dirname(here))
 src = f'{top}/build/src'; art = f'{src}/art'; out = f'{top}/build/art'; gen = f'{out}/gen'
 ndk = glob.glob(f'{top}/build/ndk/*/toolchains/llvm/prebuilt/*')[0]
-sysroot = f'{top}/build/system/root/data'
+sysroot = os.environ.get('ANDROIDIOS_SYSTEM_ROOT', f'{top}/build/system/root/data')
 debug = os.environ.get('ART_DEBUG') == '1'
 if debug: out += '-debug'
 os.makedirs(gen, exist_ok=True)

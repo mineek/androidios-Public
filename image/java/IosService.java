@@ -13,6 +13,7 @@ import android.net.NetworkScore;
 import android.net.RouteInfo;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.UserManager;
 import android.util.Log;
 import com.android.server.SystemService;
 import java.io.FileInputStream;
@@ -37,7 +38,25 @@ public final class IosService extends SystemService {
 
     public IosService(Context context) { super(context); }
 
-    @Override public void onStart() {}
+    @Override public void onStart() {
+        // One UI needs the Bluetooth manager for Continuity Service. Keep the
+        // guest radio off because there is no controller for it to open.
+        if (new java.io.File("/system/etc/floating_feature.xml").isFile()) {
+            android.content.ContentResolver settings = getContext().getContentResolver();
+            android.provider.Settings.Global.putInt(settings, "bluetooth_on", 0);
+            android.provider.Settings.Global.putInt(settings, "ble_scan_always_enabled", 0);
+            // Samsung's Auto Hotspot and Continuity still try to start BLE
+            // with both settings off. Reject those requests in the guest
+            // manager before the Bluetooth process opens the missing HCI.
+            UserManager users = getContext().getSystemService(UserManager.class);
+            try {
+                if (users != null && !users.hasUserRestriction(UserManager.DISALLOW_BLUETOOTH))
+                    users.setUserRestriction(UserManager.DISALLOW_BLUETOOTH, true);
+            } catch (SecurityException | UnsupportedOperationException e) {
+                Log.w(TAG, "Cannot restrict Bluetooth in this guest", e);
+            }
+        }
+    }
 
     @Override public void onBootPhase(int phase) {
         if (phase != PHASE_THIRD_PARTY_APPS_CAN_START) return;

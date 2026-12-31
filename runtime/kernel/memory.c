@@ -598,7 +598,7 @@ int pt_unmap(struct mem *mem, page_t start, pages_t pages) {
 
 void data_release(struct data *data) {
     if (--data->refcount == 0) {
-        if (data->host_base) munmap(data->host_base, data->host_size);
+        if (data->host_base) nmem_copy_free(data->host_base, data->host_size);
         else if (data->data != vdso_data && !data->identity) guest_page_release(data->page_pool, data->data, data->size);
         if (data->share) data_release(data->share);
         if (data->common) nmem_common_put(data->common);

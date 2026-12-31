@@ -1,3 +1,4 @@
+#include "kernel/rest.h"
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -89,6 +90,7 @@ noreturn void do_exit(int status) {
     current->exiting = true;
     unlock(&pids_lock);
     runtime_process_event("thread_exit_status",current->tgid,status);
+    if (current->rest_futex) { futex_rest_end(current->rest_futex); current->rest_futex = NULL; }
 
 #ifdef GUEST_ARM64
     // Nonzero leader exit is an unexpected exit record, not proof of a crash.
@@ -356,7 +358,7 @@ noreturn void do_exit_group(int status) {
                     if (task != current && !task->exiting) {
                         still_alive++;
                         cpu_poke(&task->cpu);
-                        if (task->thread)
+                        if (!task_wake_rested(task) && task->thread)
                             pthread_kill(task->thread, SIGUSR1);
                     }
                 }

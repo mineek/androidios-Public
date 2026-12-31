@@ -4,3 +4,13 @@ service ios-hals /system/bin/ios-hals
     group system readproc
     capabilities SYS_NICE CHOWN
     socket dnsproxyd stream 0660 root inet
+
+# An update of the app may change Settings (app/Gsi.c), and takes away what was compiled of it before.
+service ios-settings /system/bin/sh -c "cd /system/system_ext/priv-app/Settings || exit 0; [ -d oat ] || exec cmd package compile -m speed com.android.settings"
+    user root
+    group root
+    disabled
+    oneshot
+
+on property:sys.boot_completed=1
+    start ios-settings

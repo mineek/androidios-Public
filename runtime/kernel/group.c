@@ -51,7 +51,7 @@ dword_t sys_setpgid(pid_t_ id, pid_t_ pgid) {
     if (tgroup->pgid != pgid) {
         list_remove(&tgroup->pgroup);
         tgroup->pgid = pgid;
-        list_add(&pid->pgroup, &tgroup->pgroup);
+        list_add(&pid_get(pgid)->pgroup, &tgroup->pgroup);
     }
 
     err = 0;

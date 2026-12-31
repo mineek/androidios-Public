@@ -6,6 +6,7 @@
 #include "kernel/signal.h"
 #include "kernel/ptrace.h"
 #include "kernel/task.h"
+#include "kernel/rest.h"
 #include "kernel/native_offload.h"
 #include "kernel/vdso.h"
 #include "native/native.h"
@@ -116,11 +117,12 @@ static int deliver_signal_unlocked(struct task *task, int sig, struct siginfo_ i
         return 0;
     }
 
+    unpark(&task->parker);
     if (task != current) {
         // SIGUSR1 can arrive just before kevent starts waiting. Queue a
         // wakeup too so a killed app need not wait for poll's 1s timeout.
-        if (sig == SIGKILL_ && task->polling) poll_signal(task->polling);
-        pthread_kill(task->thread, SIGUSR1);
+        if (task->polling) poll_signal(task->polling);
+        if (!task_wake_rested(task)) pthread_kill(task->thread, SIGUSR1);
 
         // wake up any pthread condition waiters
         // actual madness, I hope to god it's correct

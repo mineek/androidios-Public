@@ -5,4 +5,6 @@
     </string-array>
     <!-- Which kind is a matter of Settings; a phone without buttons needs one. -->
     <bool name="config_showNavigationBar">true</bool>
+    <!-- Always at its loudest: how loud it is, is chosen on the iPhone or Mac. -->
+    <bool name="config_useFixedVolume">true</bool>
 </resources>

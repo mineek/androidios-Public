@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fts.h>
 #include <limits.h>
 #include <regex.h>
 #include <removefile.h>
@@ -229,6 +230,7 @@ static size_t ext4_caps(struct ext4 *f, const struct inode *i, uint8_t *caps) {
 
 struct out {
     int root;
+    bool oneui;
     sqlite3 *db;
     sqlite3_stmt *add_stat, *add_path, *find, *drop, *drop_stat;
     void (*progress)(double); double total, done;
@@ -240,6 +242,7 @@ static bool out_open(struct out *o, const char *dir, bool new) {
     snprintf(path, sizeof path, "%s/data", dir);
     if (new && mkdir(path, 0755)) return fail_errno("Creating the system folder");
     if ((o->root = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) return fail_errno("Opening the system folder");
+    if (!new) o->oneui = faccessat(o->root, "vendor/etc/vintf/manifest/ios-samsung.xml", F_OK, 0) == 0;
     snprintf(path, sizeof path, "%s/meta.db", dir);
     if (sqlite3_open(path, &o->db) != SQLITE_OK) return fail("The database could not be opened.");
     if (new && !SQL(o, "create table meta (id integer unique default 0, db_inode integer); insert into meta (db_inode) values (0);"
@@ -359,10 +362,20 @@ static bool skip_system(const char *p) {
         "/system/product/app/webview", "/system/product/app/WebViewGoogle", "/system/product/app/WebViewGoogle64", "/system/product/app/TrichromeLibrary", "/system/product/app/TrichromeLibrary64", "/system/priv-app/TrebleApp",
         "/system/system_ext/priv-app/AudioFX"};    // needs audio effects, and crashes without
     for (unsigned i = 0; i < sizeof no / sizeof *no; i++) if (under(p, no[i])) return true;
+    if (under(p, "/system/product/apex") && ends(p, ".apex.ext4")) return true;
     if (!strncmp(base(p), "treble-overlay-", 15)) return true;
     return !strcmp(base(p), "oat") || ends(p, ".fsv_meta") || ends(p, ".odex") || (under(p, "/system/framework") && ends(p, ".vdex"));
 }
 static const char *rest_of(const char *p) { p = strchr(p + strlen("/apex/"), '/'); return p ? p : ""; }
+// One UI keeps these running all the time for a modem, a Qualcomm chip and sensors that are
+// not here, or to send diagnostics. All of Android has to do with the threads of one app.
+static bool skip_oneui(const char *p) {
+    static const char *const no[] = {"/system/priv-app/imsservice", "/system/priv-app/ImsLogger", "/system/app/ImsSettings", "/system/app/sveservice",
+        "/system/system_ext/app/QCC", "/system/system_ext/priv-app/com.qualcomm.location", "/system/system_ext/priv-app/com.qualcomm.qti.services.systemhelper",
+        "/system/priv-app/DiagMonAgent97", "/system/priv-app/SamsungDeviceHealthManagerService", "/system/priv-app/knoxanalyticsagent"};
+    for (unsigned i = 0; i < sizeof no / sizeof *no; i++) if (under(p, no[i])) return true;
+    return !strcmp(p, "/system/lib64/libPSI.so");              // Samsung's video library is supplied separately in system_ext
+}
 static bool skip_apex(const char *p) { const char *r = rest_of(p); return under(r, "/lib") || under(r, "/lost+found"); }
 // Of virtual machines, the framework needs only the Java side.
 static bool skip_virt(const char *p) {
@@ -390,6 +403,13 @@ static bool extract(struct out *o, struct ext4 *f, uint32_t number, const char *
         char name[PATH_MAX];
         if (memchr(e + 8, '/', n) || memchr(e + 8, 0, n) || snprintf(name, sizeof name, "%s/%.*s", path, (int) n, e + 8) >= 1024) { ok = fail("The image is damaged."); break; }
         if (skip && skip(name)) continue;
+        // APFS normally folds case. If "Permissions" is created first,
+        // F_GETPATH reports that name even for "permissions", hiding every
+        // framework permission and shared library from fakefs readdir.
+        if (o->oneui) {
+            if (!strcmp(name, "/system/etc/Permissions")) strcpy(name, "/system/etc/Permissions.samsung");
+            if (skip_oneui(name)) continue;
+        }
         if (!(ok = ext4_inode(f, child, i))) break;
         const uint32_t kind = i->mode & S_IFMT;
         if (kind == S_IFDIR) { ok = extract(o, f, child, name, skip, depth + 1); continue; }
@@ -513,7 +533,8 @@ static uint64_t varint(const uint8_t **p, const uint8_t *end) {
 }
 
 struct apexes { char *info; size_t n; };
-static bool apex(struct out *o, struct src *file, const char *tmp, struct apexes *all) {
+// Support Runner system and product APEX companions (Android Runner 3e1db1e).
+static bool apex(struct out *o, struct src *file, struct src *converted, const char *product, const char *tmp, struct apexes *all) {
     struct zip z = {0}, inner = {0}; struct member m; struct file_src original, payload; struct part_src stored; int fd = -1, fd2 = -1; bool ok = zip_open(&z, file);
     struct zip *in = &z;
     if (ok && zip_find(&z, "original_apex", &m)) {                 // a compressed one
@@ -524,7 +545,15 @@ static bool apex(struct out *o, struct src *file, const char *tmp, struct apexes
     struct ext4 f = {0}; struct part_src part;
     ok = ok && (zip_find(in, "apex_payload.img", &m) || fail("An APEX in the image has no contents."));
     if (ok && m.method) { ok = (fd2 = temporary(tmp)) >= 0 && inflate_to(in->of, &m, fd2); payload = file_src(fd2); }
-    if (ok) { part = part_src(in->of, m.at, m.size); ok = ext4_open(&f, m.method ? &payload.s : &part.s); }
+    if (ok) {
+        part = part_src(in->of, m.at, m.size);
+        struct src *data = m.method ? &payload.s : &part.s;
+        // Android 17 can ship APEXes with EROFS payloads.
+        // Use the builder's ext4 copy for extraction only, reading metadata from the original APEX.
+        uint32_t magic;
+        if (converted && get(data, &magic, sizeof magic, 1024) && magic == 0xe0f5e1e2) data = converted;
+        ok = ext4_open(&f, data);
+    }
     // Its name and version are in the manifest, a protobuf.
     char name[200] = "", path[600]; uint64_t version = 1;
     const uint32_t at = ok ? ext4_find(&f, 2, "apex_manifest.pb") : 0;
@@ -541,11 +570,12 @@ static bool apex(struct out *o, struct src *file, const char *tmp, struct apexes
     if (ok && strcmp(name, "com.android.apex.cts.shim") && strcmp(name, "com.android.compos")) {
         snprintf(path, sizeof path, "/apex/%s", name);
         ok = extract(o, &f, 2, path, strcmp(name, "com.android.virt") ? skip_apex : skip_virt, 0);
-        snprintf(path, sizeof path, "/system/apex/%s.apex", name);
+        if (product) snprintf(path, sizeof path, "/system/product/apex/%s", product);
+        else snprintf(path, sizeof path, "/system/apex/%s.apex", name);
         ok = ok && light(o, in, path);
         char *line = NULL;
         asprintf(&line, "%s    <apex-info moduleName=\"%s\" modulePath=\"%s\" preinstalledModulePath=\"%s\" versionCode=\"%llu\" versionName=\"\" isFactory=\"true\" isActive=\"true\" "
-            "lastUpdateMillis=\"0\" provideSharedApexLibs=\"false\" partition=\"SYSTEM\"></apex-info>\n", all->info ? all->info : "", name, path, path, (unsigned long long) version);
+            "lastUpdateMillis=\"0\" provideSharedApexLibs=\"false\" partition=\"%s\"></apex-info>\n", all->info ? all->info : "", name, path, path, (unsigned long long) version, product ? "PRODUCT" : "SYSTEM");
         free(all->info); all->info = line;
     }
     free(z.list); free(inner.list); free(f.groups);
@@ -553,24 +583,45 @@ static bool apex(struct out *o, struct src *file, const char *tmp, struct apexes
     if (fd2 >= 0) close(fd2);
     return ok;
 }
+static bool apex_dir(struct out *o, struct ext4 *f, uint32_t dir, bool product, const char *tmp, struct apexes *all) {
+    struct inode *i = malloc(sizeof *i); struct ext4_file x = {0}; uint8_t *b = NULL;
+    bool ok = i && ext4_inode(f, dir, i) && ext4_file(&x, f, i) && i->size < 1 << 24 && (b = malloc(i->size + 1)) && get(&x.s, b, i->size, 0);
+    const size_t size = ok ? i->size : 0;
+    for (size_t at = 0; ok && at + 8 <= size && u16(b + at + 4) >= 8; at += u16(b + at + 4)) {
+        size_t length = u16(b + at + 4);
+        if (length > size - at || b[at + 6] > length - 8 || memchr(b + at + 8, '/', b[at + 6]) || memchr(b + at + 8, 0, b[at + 6])) {
+            ok = fail("Invalid APEX directory entry.");
+            break;
+        }
+        char name[256]; snprintf(name, sizeof name, "%.*s", b[at + 6], b + at + 8);
+        if (!u32(b + at) || (!ends(name, ".apex") && !ends(name, ".capex"))) continue;
+        struct ext4_file a = {0}, converted = {0};
+        char copy[264]; snprintf(copy, sizeof copy, "%s.ext4", name);
+        const uint32_t alt = ext4_find(f, dir, copy);
+        // Only flatten converted packages on product, such as Android 17 GmsCore.
+        if (product && !alt) continue;
+        if (alt) ok = ext4_inode(f, alt, i) && (i->mode & S_IFMT) == S_IFREG && ext4_file(&converted, f, i);
+        ok = ok && ext4_inode(f, u32(b + at), i) && ext4_file(&a, f, i) && apex(o, &a.s, alt ? &converted.s : NULL, product ? name : NULL, tmp, all);
+        free(converted.runs); free(a.runs);
+    }
+    free(i); free(x.runs); free(b);
+    return ok;
+}
 static bool all_apexes(struct out *o, struct ext4 *f, const char *tmp) {
     const uint32_t system = ext4_find(f, 2, "system"), dir = system ? ext4_find(f, system, "apex") : 0;
     if (!dir) return fail("This is not a system image of Android 10 or later.");
-    struct inode *i = malloc(sizeof *i); struct ext4_file x = {0}; struct apexes all = {0}; uint8_t *b = NULL;
-    bool ok = i && ext4_inode(f, dir, i) && ext4_file(&x, f, i) && i->size < 1 << 24 && (b = malloc(i->size + 1)) && get(&x.s, b, i->size, 0);
-    const size_t size = ok ? i->size : 0;
-    ok = ok && out_dir(o, "/system/apex", 0755, 0, 0);
-    for (size_t at = 0; ok && at + 8 <= size && u16(b + at + 4) >= 8; at += u16(b + at + 4)) {
-        char name[256]; snprintf(name, sizeof name, "%.*s", b[at + 6], b + at + 8);
-        if (!u32(b + at) || (!ends(name, ".apex") && !ends(name, ".capex"))) continue;
-        struct ext4_file a = {0};
-        ok = ext4_inode(f, u32(b + at), i) && ext4_file(&a, f, i) && apex(o, &a.s, tmp, &all);
-        free(a.runs);
+    struct apexes all = {0};
+    bool ok = out_dir(o, "/system/apex", 0755, 0, 0) && apex_dir(o, f, dir, false, tmp, &all);
+    const uint32_t product = ext4_find(f, system, "product");
+    struct inode i;
+    if (ok && product && ext4_inode(f, product, &i) && (i.mode & S_IFMT) == S_IFDIR) {
+        const uint32_t extra = ext4_find(f, product, "apex");
+        if (extra) ok = apex_dir(o, f, extra, true, tmp, &all);
     }
     char *text = NULL;
     const int n = asprintf(&text, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<apex-info-list>\n%s</apex-info-list>\n", all.info ? all.info : "");
     ok = ok && out_text(o, "/apex/apex-info-list.xml", S_IFREG | 0644, text, n);
-    free(text); free(all.info); free(i); free(x.runs); free(b);
+    free(text); free(all.info);
     return ok;
 }
 
@@ -594,9 +645,43 @@ static bool make_dirs(struct out *o, const char *path) {
     for (char *s = dir + 1; (s = strchr(s, '/')); *s++ = '/') { *s = 0; if (!described(o, dir, NULL) && !out_dir(o, dir, 0755, 0, 0)) return false; }
     return true;
 }
+// One UI uses its own linker and bionic ABI, including Samsung extensions
+// used before /apex is available. Only replace their allocators.
+static bool stock_part(struct out *o, const char *part) {
+    return !o->oneui || (strcmp(part, "/apex/com.android.runtime") && strcmp(part, "/system/apex/com.android.runtime.apex")
+        && strcmp(part, "/system/bin/bootstrap") && strcmp(part, "/system/lib64/bootstrap"));
+}
+static bool oneui_parts(struct out *o, const char *from) {
+    char dir[PATH_MAX];
+    if (snprintf(dir, sizeof dir, "%s/oneui", from) >= sizeof dir) return fail("The path is too long.");
+    char *roots[] = {dir, NULL};
+    FTS *tree = fts_open(roots, FTS_NOCHDIR | FTS_PHYSICAL, NULL);
+    if (!tree) return fail_errno(dir);
+    bool ok = true;
+    FTSENT *e;
+    while (ok && (e = fts_read(tree))) {
+        if (e->fts_info == FTS_D || e->fts_info == FTS_DP) continue;
+        if (e->fts_info != FTS_F) { ok = fail("Invalid One UI support files."); break; }
+        const char *path = e->fts_path + strlen(dir);
+        bool exec = under(path, "/system/bin") || ends(path, ".sh");
+        ok = make_dirs(o, path);
+        if (!ok) break;
+        forget(o, path);
+        unlinkat(o->root, path + 1, 0);
+        ok = (!clonefileat(AT_FDCWD, e->fts_path, o->root, path + 1, 0) || fail_errno(path)) &&
+            describe(o, path, &(struct ish_stat){S_IFREG | (exec ? 0755 : 0644), 0, 0, 0});
+    }
+    if (ok && errno) ok = fail_errno(dir);
+    fts_close(tree);
+    return ok;
+}
 static bool put_parts(struct out *o, const char *from) {
     char path[1100]; sqlite3 *db = NULL; sqlite3_stmt *all = NULL; bool ok = true;
-    for (unsigned i = 0; ok && i < PARTS; i++) ok = out_remove(o, parts_[i]);
+    if (o->oneui) {
+        snprintf(path, sizeof path, "%s/oneui/apex/com.android.runtime/lib64/bionic/libc.so", from);
+        if (access(path, R_OK)) return fail("This build needs the One UI 9 support files. Run tools/oneui.sh with the S938BXXSEDZL1 image and rebuild the Mac app.");
+    }
+    for (unsigned i = 0; ok && i < PARTS; i++) if (stock_part(o, parts_[i])) ok = out_remove(o, parts_[i]);
     snprintf(path, sizeof path, "%s/meta.db", from);
     ok = ok && ((sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
         sqlite3_prepare_v2(db, "select path, stat from paths join stats using (inode) order by path", -1, &all, NULL) == SQLITE_OK) || fail("The app's own system image is damaged."));
@@ -605,7 +690,7 @@ static bool put_parts(struct out *o, const char *from) {
     while (ok && sqlite3_step(all) == SQLITE_ROW) {
         snprintf(path, sizeof path, "%.*s", sqlite3_column_bytes(all, 0), (const char *) sqlite3_column_blob(all, 0));
         bool mine = false;
-        for (unsigned i = 0; i < PARTS && !mine; i++) mine = under(path, parts_[i]);
+        for (unsigned i = 0; i < PARTS && !mine; i++) mine = under(path, parts_[i]) && stock_part(o, parts_[i]);
         if (!mine || strstr(path, "/oat/") || ends(path, "/oat") || sqlite3_column_bytes(all, 1) != sizeof(struct ish_stat)) continue;
         struct ish_stat st; memcpy(&st, sqlite3_column_blob(all, 1), sizeof st);
         ok = make_dirs(o, path);
@@ -614,6 +699,7 @@ static bool put_parts(struct out *o, const char *from) {
         ok = ok && (!clonefileat(root, path + 1, o->root, path + 1, 0) || fail_errno(path)) && describe(o, path, &st);
     }
     sqlite3_finalize(all); sqlite3_close(db);
+    if (ok && o->oneui) ok = oneui_parts(o, from);
     // Our part of system_server is one more entry in the list of its jars.
     static const char jar[] = "/system/framework/ios-services.jar", list[] = "/system/etc/classpaths/systemserverclasspath.pb";
     size_t n = 0; char *old = ok ? in_text(o, list, &n) : NULL;
@@ -645,7 +731,7 @@ static const struct patch { const char *function; uint32_t code[2]; struct { uin
     {"__dl__ZN15CFIShadowWriter15InitialLinkDoneEP6soinfo", {0x52800020, RET}}, {"__cfi_slowpath", {RET}}, {"__cfi_slowpath_diag", {RET}},
     {"_Z24__init_additional_stacksP18pthread_internal_t", {0}, {{0x52a02001, 0x52900001}, {0x52807fe0, 0x52800020}}},    // mov w1, #16M -> #32K; mov w0, #1023 -> #1 (random places)
     {"pthread_exit", {0}, {{0x52a02001, 0x52900001}}},
-    {"__dl__ZN9ElfReader4LoadEP20address_space_params", {0}, {{0x540007a2, NOP}}},                                 // b.hs, if it crosses 2 MB
+    {"__dl__ZN9ElfReader4LoadEP20address_space_params", {0}},                                                       // see patch_load
     // Nor at a random distance from where the kernel puts it: signed code of an earlier process is used again there (native_mem.c).
     {"__dl_arc4random_uniform", {0x52800000, RET}},                        // mov w0, #0; ret
     // The place that every app keeps for WebView; it finds one when it is used.
@@ -657,6 +743,19 @@ static const struct patch { const char *function; uint32_t code[2]; struct { uin
 static const char *const patched_files[] = {"libcrypto", "stable_cronet_libcrypto", "libc.so", "libdl.so", "linker64", "libwebviewchromium_loader", "libandroid_runtime.so"};
 
 static int patch_symbols(uint8_t *image, size_t size, const uint8_t *b, size_t n, bool *done);
+// ElfReader::Load goes on to leave that room if the library crosses 2 MB: cmp x?, #0x200000; b.hs. Each
+// version of the compiler puts other registers, distances and instructions there. False if it is not found.
+static bool patch_load(uint32_t *code, uint64_t n) {
+    // The linker aligns libraries to 256 KB, for page tables that phones share; half of that is lost between them. To 16 KB.
+    for (uint64_t k = 0; k < n; k++) if ((code[k] & ~31u) == 0x52a00080) code[k] = 0x52880000 | (code[k] & 31);   // mov w?, #0x40000
+    unsigned found = 0;
+    for (uint64_t k = 0; k < n; k++) {
+        if ((code[k] & ~(31u << 5)) != 0xf148001f) continue;
+        for (uint64_t i = k + 1; i < n && i <= k + 4; i++)
+            if ((code[i] & 0xff00001f) == 0x54000002 || code[i] == NOP) { code[i] = NOP; found++; break; }     // or it was changed before
+    }
+    return found == 1;
+}
 static int patch_function(uint8_t *b, size_t size, const char *name, uint64_t v, uint64_t length, bool *done) {
     for (unsigned p = 0; p < sizeof patches / sizeof *patches; p++) {
         if (done[p] || strcmp(name, patches[p].function)) continue;
@@ -669,8 +768,7 @@ static int patch_function(uint8_t *b, size_t size, const char *name, uint64_t v,
             uint32_t *code = (uint32_t *) (b + at);
             done[p] = true;
             if (patches[p].code[0]) { code[0] = patches[p].code[0]; if (patches[p].code[1]) code[1] = patches[p].code[1]; return 1; }
-            // The linker aligns libraries to 256 KB, for page tables that phones share; half of that is lost between them. To 16 KB.
-            if (strstr(name, "ElfReader4Load")) for (uint64_t k = 0; k < length / 4; k++) if ((code[k] & ~31u) == 0x52a00080) code[k] = 0x52880000 | (code[k] & 31);   // mov w?, #0x40000
+            if (strstr(name, "ElfReader4Load")) return patch_load(code, length / 4) ? 1 : -1;
             for (unsigned c = 0; c < 2 && patches[p].change[c].from; c++) {
                 unsigned hits = 0; bool before = false;                // was it changed before?
                 for (uint64_t k = 0; k < length / 4; k++) { before |= code[k] == patches[p].change[c].to; if (code[k] == patches[p].change[c].from) { code[k] = patches[p].change[c].to; hits++; } }
@@ -722,6 +820,57 @@ static int patch_symbols(uint8_t *image, size_t size, const uint8_t *b, size_t n
     }
     return hits;
 }
+// A string in Dalvik's code. NULL if it is not there.
+static const char *dex_string(const uint8_t *dex, size_t size, uint32_t k) {
+    const uint32_t n = u32(dex + 56), ids = u32(dex + 60);
+    if (k >= n || ids > size || (uint64_t) n * 4 > size - ids) return NULL;
+    uint32_t at = u32(dex + ids + k * 4);
+    while (at < size && dex[at] & 0x80) at++;              // its length is in front
+    return at < size && memchr(dex + at, 0, size - at) ? (const char *) dex + at + 1 : NULL;
+}
+static bool dex_method(const uint8_t *dex, size_t size, uint32_t k, const char *class, const char *name) {
+    const uint32_t types = u32(dex + 64), type_ids = u32(dex + 68), n = u32(dex + 88), ids = u32(dex + 92);
+    if (k >= n || ids > size || (uint64_t) n * 8 > size - ids || type_ids > size || (uint64_t) types * 4 > size - type_ids || u16(dex + ids + k * 8) >= types) return false;
+    const char *c = dex_string(dex, size, u32(dex + type_ids + u16(dex + ids + k * 8) * 4)), *m = dex_string(dex, size, u32(dex + ids + k * 8 + 4));
+    return c && m && !strcmp(c, class) && !strcmp(m, name);
+}
+// Settings crashes on its page for sound if there is no Bluetooth. MediaOutputPreferenceController.onStart registers with
+// Bluetooth if that is there, and then with LocalMediaManager, which has nothing to register with then. In Dalvik's code:
+// if-eqz v?, +13; iget-object; invoke-virtual; move-result-object; iget-object; invoke-virtual; iget-object; if-eqz v?, +5;
+// invoke-virtual (registerCallback); return-void. The first condition goes to the end instead, +20.
+static bool patch_settings(struct out *o, const char *path) {
+    const int fd = openat(o->root, path + 1, O_RDWR | O_CLOEXEC); struct stat st; uint8_t *b = MAP_FAILED; bool changed = false;
+    if (fd < 0) return errno == ENOENT || fail_errno(path);
+    struct file_src file = file_src(fd); struct zip z = {0}; struct member m;
+    if (fstat(fd, &st) || (b = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED || !zip_open(&z, &file.s)) goto out;
+    for (uint32_t at = 0, entry = 0; !changed && zip_next(&z, &at, &m); entry = at) {
+        // As they are in a package, or this could not change them. Then it stays as it is.
+        if (strncmp(m.name, "classes", 7) || !ends(m.name, ".dex") || m.method || m.at + m.size > (uint64_t) st.st_size || m.size < 112) continue;
+        uint8_t *dex = b + m.at, *found = NULL; unsigned hits = 0;
+        for (size_t i = u32(dex + 108) & ~1u; i + 42 <= m.size; i += 2) {        // from data_off on
+            uint8_t *c = dex + i;
+            if (c[0] != 0x38 || u16(c + 2) != 13 || c[4] != 0x54 || c[8] != 0x6e || c[14] != 0x0c || c[16] != 0x54 || c[20] != 0x6e || c[26] != 0x54 ||
+                c[30] != 0x38 || u16(c + 32) != 5 || c[34] != 0x6e || u16(c + 40) != 0x0e) continue;
+            if (dex_method(dex, m.size, u16(c + 36), "Lcom/android/settingslib/media/LocalMediaManager;", "registerCallback")) { found = c; hits++; }
+        }
+        if (hits != 1) continue;
+        found[2] = 20;
+        // Its checksum, and that of the package's list, by which ART sees that what was compiled is not for this.
+        const uint32_t sum = (uint32_t) adler32(1, dex + 12, m.size - 12), local = u32(z.list + entry + 42);
+        for (int i = 0; i < 4; i++) dex[8 + i] = sum >> 8 * i;
+        const uint32_t crc = (uint32_t) crc32(0, dex, m.size);
+        for (int i = 0; i < 4; i++) b[z.at + entry + 16 + i] = b[local + 14 + i] = crc >> 8 * i;
+        changed = true;
+    }
+out:
+    free(z.list);
+    if (b != MAP_FAILED) munmap(b, st.st_size);
+    close(fd);
+    if (!changed) return true;
+    fprintf(stderr, "gsi: %s changed\n", path);
+    char oat[1100]; snprintf(oat, sizeof oat, "%.*s/oat", (int) (base(path) - path - 1), path);
+    return out_remove(o, oat);
+}
 static bool patch_all(struct out *o) {
     sqlite3_stmt *all = NULL; bool ok = true; int hits = 0;
     sqlite3_prepare_v2(o->db, "select path, stat from paths join stats using (inode)", -1, &all, NULL);
@@ -738,6 +887,8 @@ static bool patch_all(struct out *o) {
     }
     sqlite3_finalize(all);
     fprintf(stderr, "gsi: %d functions changed\n", hits);
+    static const char *const settings[] = {"/system/system_ext/priv-app/Settings/Settings.apk", "/system/priv-app/Settings/Settings.apk", "/system/product/priv-app/Settings/Settings.apk"};
+    for (unsigned i = 0; ok && !o->oneui && i < 3; i++) ok = patch_settings(o, settings[i]);
     return ok;
 }
 
@@ -759,7 +910,16 @@ static bool fit_script(struct out *o, const char *path) {
     char *text = in_text(o, path, NULL); bool ok = true;
     // Generic images look for what is wrong with the vendor partition of the phone they got on, and repair it. This one is made for them.
     const bool repair = text && (strstr(text, "phhsu_daemon") || strstr(text, "/phh-") || strstr(text, "vndk-detect"));
-    if (text && (strstr(daemons, name) || repair)) {
+    // The phone's Fkeymaster and kernel dump collectors are absent. Samsung's
+    // dumpstate walks every guest thread on an ANR and can crash the host.
+    bool unsupported = o->oneui && !strcmp(name, " fabric_crypto ");
+    if (text && o->oneui && !strcmp(name, " dumpstate ")) {
+        // The Samsung ANR handler requires ctl.start bugreportm to work.
+        // Direct users to the app log when the phone collector is unavailable.
+        const char diagnostic[] = "service bugreportm /system/bin/log -t Androidios Kernel dump unavailable. See android.log\n"
+            "    class main\n    user shell\n    disabled\n    oneshot\n";
+        ok = replace(o, path, diagnostic, sizeof diagnostic - 1);
+    } else if (text && (strstr(daemons, name) || repair || unsupported)) {
         char *to = text;                                    // comments stay: libmeminfo finds the release in netbpfload's
         for (char *s = text, *next; *s; s = next) { next = strchr(s, '\n'); next = next ? next + 1 : s + strlen(s); if (*s == '#') { memmove(to, s, next - s); to += next - s; } }
         ok = replace(o, path, text, to - text);
@@ -774,7 +934,12 @@ static bool fit_script(struct out *o, const char *path) {
             snprintf(line, sizeof line, "%.*s", (int) length, from);
             bool drop = false;
             for (unsigned i = 0; i < n; i++) drop |= !regexec(&r[i], line, 0, NULL, 0);
+            // Android 17 vold expects the checkpoint query before the boot commit.
+            if (o->oneui && !strcmp(line, "exec - system system -- /system/bin/vdc checkpoint prepareCheckpoint")) drop = false;
             if (!drop) add(&b, s, next - s);
+            // DeX over USB has no corresponding hardware here.
+            if (o->oneui && !strcmp(line, "service ss_conn_daemon2_service /system/bin/ss_conn_daemon2") &&
+                strncmp(next, "    disabled\n", 13)) add(&b, "    disabled\n", 13);
         }
         for (unsigned i = 0; i < n; i++) regfree(&r[i]);
         ok = replace(o, path, b.p, b.n);
@@ -794,7 +959,7 @@ static bool fit(struct out *o) {
     // Google's setup cannot be left without signing in, and Google may refuse that on a device it does not know.
     // An account can be added later in Settings.
     static const char *const props[] = {"/system/build.prop", "/system/product/etc/build.prop"};
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; !o->oneui && i < 2; i++) {
         char *all = in_text(o, props[i], NULL), *mode = all ? strstr(all, "ro.setupwizard.mode=") : NULL;
         if (mode && (!strncmp(mode + 20, "OPTIONAL", 8) || !strncmp(mode + 20, "REQUIRED", 8))) { memcpy(mode + 20, "DISABLED", 8); ok = ok && replace(o, props[i], all, strlen(all)); }
         free(all);
@@ -848,6 +1013,23 @@ static void (*show)(double);
 static void first_part(double p) { if (show) show(p * 0.4); }
 static void second_part(double p) { if (show) show(0.4 + p * 0.55); }
 
+static bool detect_oneui(struct out *o, struct ext4 *f, uint32_t system, const char *parts) {
+    uint32_t etc = ext4_find(f, system, "etc");
+    if (!etc || !ext4_find(f, etc, "floating_feature.xml")) return true;
+    struct inode *i = malloc(sizeof *i);
+    struct ext4_file x = {0};
+    uint32_t prop = ext4_find(f, system, "build.prop");
+    char *text = NULL;
+    const char release[] = "\nro.build.version.incremental=S938BXXSEDZL1\n";
+    o->oneui = prop && i && ext4_inode(f, prop, i) && i->size <= (1 << 20) && ext4_file(&x, f, i) &&
+        (text = malloc(i->size)) && get(&x.s, text, i->size, 0) && memmem(text, i->size, release, sizeof release - 1);
+    free(i); free(x.runs); free(text);
+    if (!o->oneui) return fail("This Samsung firmware is unsupported. Use the S938BXXSEDZL1 One UI 9 image.");
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/oneui/system/build.prop", parts);
+    return !access(path, R_OK) || fail("Run tools/oneui.sh with the S938BXXSEDZL1 image and rebuild the Mac app before importing it.");
+}
+
 bool gsi_install(const char *image, const char *parts, const char *dir, const char *tmp, void (*progress)(double), char *error, unsigned error_size) {
     set_error(error, error_size);
     struct out o = {.root = -1, .progress = second_part}; struct ext4 f = {0}; struct sparse_src sparse = {0}; uint32_t magic = 0;
@@ -858,7 +1040,8 @@ bool gsi_install(const char *image, const char *parts, const char *dir, const ch
     bool ok = get(of, &magic, 4, 0);
     if (ok && magic == 0xed26ff3a) { ok = sparse_open(&sparse, of); of = &sparse.s; }
     o.total = of->size;
-    ok = ok && ext4_open(&f, of) && (ext4_find(&f, 2, "system") || fail("This is not a system image that can be used.")) && out_open(&o, dir, true);
+    const uint32_t system = ok && ext4_open(&f, of) ? ext4_find(&f, 2, "system") : 0;
+    ok = ok && (system || fail("This is not a system image that can be used.")) && detect_oneui(&o, &f, system, parts) && out_open(&o, dir, true);
     ok = ok && extract(&o, &f, 2, "", skip_system, 0) && out_dir(&o, "/apex", 0755, 0, 0) && all_apexes(&o, &f, tmp) && put_parts(&o, parts) && fit(&o);
     if (ok && !described(&o, "/data", NULL)) ok = out_dir(&o, "/data", 0771, 1000, 1000);
     ok = out_close(&o, ok, dir);

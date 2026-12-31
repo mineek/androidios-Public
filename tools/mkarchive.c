@@ -1,5 +1,6 @@
 // mkarchive ROOT OUT: pack a directory (data/ and meta.db) into the format of
-// app/Archive.h. mkarchive -x ARCHIVE DIR unpacks one, for testing.
+// app/Archive.h. mkarchive -x ARCHIVE DIR [PATH] unpacks one, or one file of it. mkarchive -u ARCHIVE ROOT
+// replaces or adds the files that are in ROOT; their folders have to be in the archive (tools/update.sh).
 #include <compression.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "../app/Archive.h"
@@ -34,13 +36,88 @@ static int by_kind(const void *a, const void *b) {
 }
 static void show(double p) { fprintf(stderr, "\r%3.0f%%", p * 100); }
 
+static const char *only;
+static bool leads(const char *a, const char *b) { const size_t n = strlen(a); return !strncmp(a, b, n) && (!b[n] || b[n] == '/'); }
+static bool wanted(const char *path) { return leads(path, only) || leads(only, path); }
+
+static int update(const char *archive, const char *root) {
+    const int fd = open(archive, O_RDWR);
+    struct stat st; struct archive_header h;
+    if (fd < 0 || fstat(fd, &st) || pread(fd, &h, sizeof h, 0) != sizeof h || h.magic != ARCHIVE_MAGIC) { perror(archive); return 1; }
+    const uint8_t *map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { perror(archive); return 1; }
+    char *tables = malloc(h.tables_raw + 1); tables[h.tables_raw] = 0;
+    if (compression_decode_buffer((uint8_t *) tables, h.tables_raw, map + h.tables_off, h.tables_size, NULL, COMPRESSION_LZFSE) != h.tables_raw) { fprintf(stderr, "damaged\n"); return 1; }
+    char *roots[] = {(char *) root, NULL};
+    const size_t skip = strlen(root) + 1;
+    struct archive_block *blocks = malloc((h.nblock + 4096) * sizeof *blocks);
+    memcpy(blocks, map + h.blocks_off, h.nblock * sizeof *blocks);
+    const uint32_t old = h.nblock;
+    off_t at = (st.st_size + 7) & ~7;
+    uint8_t *raw = malloc(BLOCK), *packed = malloc(BLOCK + BLOCK / 8);
+    FTS *f = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    for (FTSENT *e; (e = fts_read(f)); ) {
+        if (e->fts_info != FTS_F) continue;
+        const char *path = e->fts_path + skip, *p = tables;
+        bool folder = !strchr(path, '/');
+        for (uint32_t i = 0; i < h.ndir; i++, p += strlen(p) + 1) folder |= strrchr(path, '/') && strlen(p) == (size_t) (strrchr(path, '/') - path) && !strncmp(p, path, strlen(p));
+        for (uint32_t i = 0; i < 2 * h.nlink; i++, p += strlen(p) + 1) if (!strcmp(p, path)) { fprintf(stderr, "%s has links\n", path); return 1; }
+        if (!folder) { fprintf(stderr, "no folder for %s\n", path); return 1; }
+        files = realloc(files, (nfile + 1) * sizeof *files);
+        files[nfile++] = (struct file) {strdup(path), e->fts_statp->st_size, 0};
+    }
+    fts_close(f);
+    #define BLOCK_OUT(b) do { const size_t c = compression_encode_buffer(packed, BLOCK + BLOCK / 8, raw, r, NULL, COMPRESSION_LZFSE); \
+        if (!c || pwrite(fd, packed, c, at) != (ssize_t) c) { perror("write"); return 1; } blocks[b] = (struct archive_block) {at, (uint32_t) c, (uint32_t) r}; at += c; } while (0)
+    // Out of the blocks where they were ...
+    for (uint32_t b = 0; b < old; b++) {
+        const size_t n = blocks[b].raw; size_t r = 0; bool changed = false;
+        if (n > BLOCK || compression_decode_buffer(raw, n, map + blocks[b].off, blocks[b].size, NULL, COMPRESSION_LZFSE) != n) { fprintf(stderr, "damaged\n"); return 1; }
+        for (size_t i = 0; i < n; ) {
+            struct archive_record rec; memcpy(&rec, raw + i, sizeof rec);
+            const size_t length = sizeof rec + rec.path_len + rec.size; bool drop = false;
+            for (size_t k = 0; k < nfile; k++) drop |= strlen(files[k].path) == rec.path_len && !memcmp(raw + i + sizeof rec, files[k].path, rec.path_len);
+            if (!drop) { memmove(raw + r, raw + i, length); r += length; } else changed = true;
+            i += length;
+        }
+        if (changed && r) BLOCK_OUT(b);
+        else if (changed) blocks[b].raw = 0;
+    }
+    h.nblock = 0;
+    for (uint32_t b = 0; b < old; b++) if (blocks[b].raw) blocks[h.nblock++] = blocks[b];
+    // ... and into new ones.
+    for (size_t k = 0; k < nfile; k++) {
+        char full[4096]; snprintf(full, sizeof full, "%s/%s", root, files[k].path);
+        const int in = open(full, O_RDONLY); uint64_t off = 0;
+        do {
+            const size_t room = BLOCK - sizeof(struct archive_record) - strlen(files[k].path);
+            struct archive_record rec = {off, files[k].size, (uint32_t) (files[k].size - off < room ? files[k].size - off : room), (uint16_t) strlen(files[k].path), 0};
+            size_t r = sizeof rec; memcpy(raw, &rec, r);
+            memcpy(raw + r, files[k].path, rec.path_len); r += rec.path_len;
+            if (in < 0 || pread(in, raw + r, rec.size, off) != (ssize_t) rec.size) { perror(full); return 1; }
+            r += rec.size; off += rec.size;
+            if (h.nblock == old + 4096) { fprintf(stderr, "too much\n"); return 1; }
+            BLOCK_OUT(h.nblock); h.nblock++;
+        } while (off < files[k].size);
+        close(in);
+        printf("%s\n", files[k].path);
+    }
+    h.total_raw = 0;
+    for (uint32_t b = 0; b < h.nblock; b++) h.total_raw += blocks[b].raw;
+    at = (at + 7) & ~7; h.blocks_off = at;
+    if (pwrite(fd, blocks, h.nblock * sizeof *blocks, at) < 0 || pwrite(fd, &h, sizeof h, 0) < 0 || close(fd)) { perror("write"); return 1; }
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc == 4 && !strcmp(argv[1], "-x")) {
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "-x")) {
         char error[256];
-        if (archive_unpack(argv[2], argv[3], NULL, show, error, sizeof error)) { fputc('\n', stderr); return 0; }
+        only = argv[4];
+        if (archive_unpack(argv[2], argv[3], only ? wanted : NULL, show, error, sizeof error)) { fputc('\n', stderr); return 0; }
         fprintf(stderr, "\n%s\n", error); return 1;
     }
-    if (argc != 3) { fprintf(stderr, "usage: mkarchive ROOT OUT | -x ARCHIVE DIR\n"); return 2; }
+    if (argc == 4 && !strcmp(argv[1], "-u")) return update(argv[2], argv[3]);
+    if (argc != 3) { fprintf(stderr, "usage: mkarchive ROOT OUT | -x ARCHIVE DIR [PATH] | -u ARCHIVE ROOT\n"); return 2; }
     struct buf tables = {0}, links = {0};
     struct archive_header h = {.magic = ARCHIVE_MAGIC};
     char *roots[] = {argv[1], NULL};

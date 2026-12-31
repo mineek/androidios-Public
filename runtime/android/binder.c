@@ -18,6 +18,7 @@
 #include "platform/platform.h"
 #include "platform/guest_memory.h"
 #include "kernel/task.h"
+#include "kernel/rest.h"
 #include "fs/dev.h"
 #include "fs/poll.h"
 #include "android/binder.h"
@@ -93,6 +94,7 @@ struct thread {
     bool gone;
     bool must_return;                     // from its read, even with nothing
     int users;
+    pid_t_ rests;                          // without a host thread: to be called, too
     struct extended_error error;
 };
 struct proc {
@@ -213,8 +215,12 @@ static bool queued(struct work *w) { return !list_empty(&w->link); }
 
 static bool available(struct thread *t) { return !t->stack && list_empty(&t->todo); }
 
-static void wake_thread(struct thread *t) {
+static void wake_up(struct thread *t) {
     notify(&t->wake);
+    if (t->rests) task_rest_call(t->rests);
+}
+static void wake_thread(struct thread *t) {
+    wake_up(t);
     if (t->looper & POLLS) poll_wake_later(t->proc);
 }
 static struct thread *take_waiting(struct proc *p) {
@@ -225,7 +231,7 @@ static struct thread *take_waiting(struct proc *p) {
 }
 static void wake_proc(struct proc *p) {
     struct thread *t = take_waiting(p);
-    if (t) { notify(&t->wake); return; }
+    if (t) { wake_up(t); return; }
     list_for_each_entry(&p->threads, t, link)
         if ((t->looper & POLLS) && available(t)) { poll_wake_later(p); break; }
 }
@@ -759,7 +765,7 @@ static void drop_thread(struct thread *thread) {
     if (unanswered) fail_reply(unanswered, BR_DEAD_REPLY);
     while (!list_empty(&thread->todo)) discard(p, list_first_entry(&thread->todo, struct work, link));
     thread->gone = true;
-    notify(&thread->wake);
+    wake_up(thread);
     if (!thread->users) free_thread(thread);
 }
 
@@ -934,6 +940,21 @@ static unsigned looper_limit(const struct proc *p) {
     return p->max_threads;
 }
 
+// The thread makes its read again, or leaves for a signal.
+void binder_rest_end(void *rested, bool leaves) {
+    struct thread *t = rested;
+    lock(&big);
+    t->rests = 0;
+    t->users--;
+    if (t->gone) {
+        if (!t->users) free_thread(t);
+    } else {
+        list_remove_safe(&t->waiting); list_init(&t->waiting);
+        if (leaves && !list_empty(&t->proc->todo)) wake_proc(t->proc);
+    }
+    leave();
+}
+
 static int read_commands(struct proc *p, struct thread *thread, struct write_read *bwr, bool nonblock) {
     char buf[1024];
     if (bwr->read_consumed > bwr->read_size) return _EINVAL;
@@ -946,18 +967,34 @@ static int read_commands(struct proc *p, struct thread *thread, struct write_rea
     struct fixup *fixups = NULL;
     unsigned nfixups = 0;
     char *message = NULL;
+    unsigned idle = 0;                     // ms
     lock(&big);
 again:;
     const bool for_proc = available(thread);
     while (!(thread->ready || thread->must_return || (for_proc && !list_empty(&p->todo)))) {
         if (nonblock) { err = _EAGAIN; break; }
-        if (for_proc) list_add(&p->waiting, &thread->waiting);
+        if (for_proc && list_empty(&thread->waiting)) list_add(&p->waiting, &thread->waiting);
         thread->users++;
         if (nwake || nclose) { leave(); lock(&big); }
         if (!thread->gone && !(thread->ready || thread->must_return || (for_proc && !list_empty(&p->todo)))) {
+            const unsigned rest = for_proc && (thread->looper & (REGISTERED | ENTERED)) ? task_rest_ms() : 0;
+            if (rest && idle >= rest && task_may_rest()) {
+                // Those with a host thread go first. It stays counted in users.
+                task_rest_prepare();
+                list_remove_safe(&thread->waiting);
+                list_add_tail(&p->waiting, &thread->waiting);
+                thread->rests = current->pid;
+                current->rest_binder = thread;
+                current->rest_fd = fd_retain(p->fd);
+                current->rest_until = 0;
+                leave();
+                return _EINTR;             // see task_rest
+            }
+            struct timespec some = {.tv_sec = rest / 1000};
             current->blocking = true;
-            err = wait_for(&thread->wake, &big, NULL);
+            err = wait_for(&thread->wake, &big, rest ? &some : NULL);
             current->blocking = false;
+            if (err == _ETIMEDOUT) { err = 0; idle += rest; }
         }
         thread->users--;
         if (thread->gone) {                // the process is over
@@ -965,7 +1002,7 @@ again:;
             leave();
             return _EINTR;
         }
-        list_remove_safe(&thread->waiting); list_init(&thread->waiting);
+        if (err || thread->ready || thread->must_return || (for_proc && !list_empty(&p->todo))) { list_remove_safe(&thread->waiting); list_init(&thread->waiting); }
         if (err) break;
     }
     const bool returns = thread->must_return;
@@ -1072,7 +1109,7 @@ static void binder_flush(struct fd *fd) {
     if (!p) return;
     lock(&big);
     struct thread *t;
-    list_for_each_entry(&p->threads, t, link) { t->must_return = true; notify(&t->wake); }
+    list_for_each_entry(&p->threads, t, link) { t->must_return = true; wake_up(t); }
     unlock(&big);
 }
 

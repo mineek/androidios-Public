@@ -59,12 +59,9 @@ static int native_poll_set(struct pollfd_ *set, struct fd **files, unsigned coun
             if(remaining<=0){result=0;break;}
             if(remaining<1000)milliseconds=(int)remaining+(remaining>(int)remaining);
         }
-        for(unsigned i=0;i<count;i++)if(files[i])sockrestart_begin_listen_wait(files[i]);
         current->blocking=true;int n=poll(host,host_count,milliseconds);int error=errno;
         current->blocking=false;
-        bool restart=n<0&&error==EINTR&&sockrestart_should_restart_listen_wait();
-        for(unsigned i=0;i<count;i++)if(files[i])sockrestart_end_listen_wait(files[i]);
-        if(n<0&&!restart){errno=error;result=errno_map();break;}
+        if(n<0){errno=error;result=errno_map();break;}
         // Native events only wake this loop. The description's poll method
         // remains authoritative for Linux half-close and nested epoll state.
     }

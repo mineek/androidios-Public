@@ -15,6 +15,7 @@
 #include "kernel/init.h"
 #include "graphics/guest_gpu.h"
 #include "android/boot.h"
+#include "native/native.h"
 #include "fs/path.h"
 #include "fs/devices.h"
 #include "emu/cpu.h"
@@ -279,12 +280,15 @@ int main(int argc, char *const argv[]) {
     const char *term = getenv("TERM");
     if (term && term[0] != '\0')
         append_boot_env(envp, sizeof(envp), &p, "TERM=%s", term);
+    // Folder of the packs for the Mac: run what is in them as native code, like the app.
+    if (getenv("LX_PACKS") && !native_init(getenv("LX_PACKS"), NULL)) fprintf(stderr, "%s\n", native_status());
     int err = xX_main_Xx(argc, argv, envp);
     if (err < 0) {
         fprintf(stderr, "xX_main_Xx: %s\n", strerror(-err));
         return err;
     }
-    err = android_prepare(getenv("LX_REDUCED_RESOLUTION") != NULL);
+    const char *hz = getenv("LX_HZ");
+    err = android_prepare(getenv("LX_REDUCED_RESOLUTION") != NULL, hz ? atoi(hz) : 60, 0);
     void lx_cli_init(void);
     lx_cli_init();
     if (err < 0) return 1;

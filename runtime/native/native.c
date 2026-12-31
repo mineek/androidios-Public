@@ -22,6 +22,7 @@
 #include "fs/fd.h"
 #include "kernel/fs.h"
 #include "kernel/task.h"
+#include "kernel/seccomp.h"
 #include "kernel/memory.h"
 #include "platform/host_context_aarch64.h"
 #include "gpu/gpu.h"
@@ -57,7 +58,14 @@ extern char native_enter_window[], native_enter_window_end[], native_svc[], nati
 
 uint8_t *native_map;
 
-struct pack { int fd; off_t guest_off, index_off; size_t index_size; };
+struct pack {
+    int fd;
+    off_t guest_off, index_off;
+    size_t index_size;
+#if TARGET_OS_OSX
+    void *translated;
+#endif
+};
 // An index with its packs: one comes with the app, and every image that was
 // translated on the device (late.c) is one more. np_mod.flags has its number.
 struct set {
@@ -132,6 +140,36 @@ static bool use_index(struct set *set, const char *p, size_t size) {
     return true;
 }
 
+#if TARGET_OS_OSX
+// App Sandbox allows executable file mappings from the signed bundle, not
+// the translations cache. Keep one read/execute image per translated module.
+// Reuse those physical pages across guest processes at their ELF addresses.
+static bool memory_cache;
+void native_use_memory_cache(void) { memory_cache = true; }
+
+static bool prepare_translation(struct pack *pack) {
+    if (pack->index_off <= pack->guest_off) { errno = EINVAL; return false; }
+    size_t length = pack->index_off - pack->guest_off;
+    char *code = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (code == MAP_FAILED) return false;
+    for (size_t n = 0; n < length;) {
+        ssize_t r = pread(pack->fd, code + n, length - n, pack->guest_off + n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { if (!r) errno = EIO; goto bad; }
+        n += r;
+    }
+    __builtin___clear_cache(code, code + length);
+    if (mprotect(code, length, PROT_READ | PROT_EXEC)) goto bad;
+    pack->translated = code;
+    close(pack->fd);                       // both code and index are resident mappings
+    pack->fd = -1;
+    return true;
+bad:
+    munmap(code, length);
+    return false;
+}
+#endif
+
 const struct np_mod *native_add_late(const char *path, char *error, size_t error_size) {
     static _Atomic unsigned nsets = 1;
     struct pack *pack = calloc(1, sizeof *pack);
@@ -144,9 +182,16 @@ const struct np_mod *native_add_late(const char *path, char *error, size_t error
     if (!pack->index_size || pack->index_off % NP_PAGE) goto bad;
     index = mmap(NULL, pack->index_size, PROT_READ, MAP_PRIVATE, pack->fd, pack->index_off);
     if (index == MAP_FAILED || !use_index(set, index, pack->index_size) || set->nmod != 1) goto bad;
-    void *x = mmap(NULL, NP_PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, pack->fd, pack->guest_off);
-    if (x == MAP_FAILED) { snprintf(error, error_size, "%s: executable mapping refused: %s", path, strerror(errno)); goto bad; }
-    munmap(x, NP_PAGE);
+#if TARGET_OS_OSX
+    if (memory_cache) {
+        if (!prepare_translation(pack)) { snprintf(error, error_size, "preparing code: %s", strerror(errno)); goto bad; }
+    } else
+#endif
+    {
+        void *x = mmap(NULL, NP_PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, pack->fd, pack->guest_off);
+        if (x == MAP_FAILED) { snprintf(error, error_size, "%s: executable mapping refused: %s", path, strerror(errno)); goto bad; }
+        munmap(x, NP_PAGE);
+    }
     unsigned n = nsets;
     do if (n >= MAX_SETS) { snprintf(error, error_size, "too many translated images"); goto bad; }
     while (!atomic_compare_exchange_weak(&nsets, &n, n + 1));
@@ -156,6 +201,9 @@ const struct np_mod *native_add_late(const char *path, char *error, size_t error
     sets[n] = set;
     return mod;
 bad:
+#if TARGET_OS_OSX
+    if (pack->translated) munmap(pack->translated, pack->index_off - pack->guest_off);
+#endif
     if (pack->fd >= 0) close(pack->fd);
     if (index != MAP_FAILED) munmap(index, pack->index_size);
     free((void *) set->views); free(set); free(pack); free(mod);
@@ -165,7 +213,7 @@ bad:
 void native_close_late(const struct np_mod *m) {
     if (!native_text_view(m)) return;      // needed when the mapping is partly replaced
     struct pack *p = (struct pack *) pack_of(m);
-    close(p->fd);
+    if (p->fd >= 0) close(p->fd);
     p->fd = -1;
 }
 
@@ -252,6 +300,14 @@ bool native_init(const char *dir, const char *index) {
 
 const void *native_text_view(const struct np_mod *m) {
     const struct set *set = set_of(m);
+#if TARGET_OS_OSX
+    const struct pack *pack = pack_of(m);
+    if (pack->translated) {
+        size_t size = pack->index_off - pack->guest_off;
+        if (m->text_pack_off > size || m->text_end - m->text_start > size - m->text_pack_off) return NULL;
+        return (const char *)pack->translated + m->text_pack_off;
+    }
+#endif
     const void *_Atomic *slot = &set->views[m - set->mods];
     const void *view = *slot;
     if (view) return view;
@@ -306,10 +362,31 @@ const struct np_mod *native_find(struct fd *fd) {
     return m ? m : late_find(fd);
 }
 
+const struct np_mod *native_find_at(struct fd *fd, off_t offset, off_t *start) {
+    *start = 0;
+    const struct np_mod *m = late_find_part(fd, offset, start);
+    return m || *start ? m : native_find(fd);
+}
+
 static int map_slice(const struct np_mod *m, uint64_t addr, uint64_t len, uint64_t off, uint8_t kind) {
     if (!len) return 0;
-    void *r = mmap((void *) addr, len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, pack_of(m)->fd, pack_of(m)->guest_off + off);
-    if (r == MAP_FAILED) return -1;
+    const struct pack *p = pack_of(m);
+#if TARGET_OS_OSX
+    if (p->translated) {
+        size_t size = p->index_off - p->guest_off;
+        if (off > size || len > size - off) return -1;
+        vm_address_t to = addr;
+        vm_prot_t cur, max;
+        kern_return_t kr = vm_remap(mach_task_self(), &to, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            mach_task_self(), (uintptr_t)p->translated + off, TRUE, &cur, &max, VM_INHERIT_NONE);
+        if (kr != KERN_SUCCESS || !(cur & VM_PROT_EXECUTE)) {
+            printk("NATIVE: translated code mapping failed (%d)\n", kr);
+            return -1;
+        }
+    } else
+#endif
+    if (mmap((void *)addr, len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, p->fd, p->guest_off + off) == MAP_FAILED)
+        return -1;
     memset(&native_map[addr >> NATIVE_PAGE_BITS], kind, len >> NATIVE_PAGE_BITS);
     return 0;
 }
@@ -525,6 +602,16 @@ struct native_calls *native_calls_copy(void) {
     return c;
 }
 
+// All that this host thread knows of the guest's; false if it has to stay.
+bool native_calls_take(struct native_calls **out) {
+    *out = NULL;
+    if (nrestored) return false;
+    *out = native_calls_copy();
+    if (calls.n && !*out) return false;
+    calls.n = 0;
+    return true;
+}
+
 void native_calls_adopt(struct native_calls *from, struct cpu_state *cpu) {
     if (!from) return;
     for (size_t i = 0; i < from->n; i++) push_call(from->v[i]);
@@ -548,6 +635,12 @@ void native_calls_reset(void) {
 static uint64_t after_stub(struct cpu_state *cpu) {
     const uint32_t *next = (void *) (cpu->native_tail + 4);   // the original instruction, or a branch back
     return (uint64_t) next + (*next >> 26 == 5 ? (int64_t) ((uint64_t) (*next & 0x3ffffff) << 38) >> 36 : 0);
+}
+
+// Android reads the clock all the time, and there is no vDSO that native code could call.
+#define CLOCK_GETTIME 113
+static bool plain_clock(uint64_t id) {
+    return (id == 0 || id == 1 || (id >= 4 && id <= 7)) && !current->ptrace.syscall_trace && seccomp_allows(CLOCK_GETTIME);
 }
 
 int native_run(struct cpu_state *cpu) {
@@ -576,8 +669,10 @@ int native_run(struct cpu_state *cpu) {
         // A game makes hundreds of thousands of these in a second. They need
         // nothing of what surrounds other system calls, except that a signal
         // may have come in the meantime.
-        if (interrupt != INT_SYSCALL || cpu->regs[8] != GPU_SYSCALL || __atomic_load_n(&cpu->_poked, __ATOMIC_SEQ_CST)) break;
-        cpu->regs[0] = gpu_call(cpu->regs[0], cpu->regs[1]);
+        if (interrupt != INT_SYSCALL || __atomic_load_n(&cpu->_poked, __ATOMIC_SEQ_CST)) break;
+        if (cpu->regs[8] == GPU_SYSCALL) cpu->regs[0] = gpu_call(cpu->regs[0], cpu->regs[1]);
+        else if (cpu->regs[8] == CLOCK_GETTIME && plain_clock(cpu->regs[0])) cpu->regs[0] = (int64_t) (int32_t) sys_clock_gettime(cpu->regs[0], cpu->regs[1]);
+        else break;
         cpu->pc = after_stub(cpu);
         cpu->native_go[0] = (uintptr_t) cpu; cpu->native_go[1] = cpu->native_tail;
         if (__atomic_load_n(&cpu->_poked, __ATOMIC_SEQ_CST)) { interrupt = INT_GPU_DONE; break; }

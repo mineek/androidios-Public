@@ -218,6 +218,7 @@ if get_option('kernel') == 'ish'
         'fs/poll.c',
         'kernel/poll.c',
         'kernel/epoll.c',
+        'kernel/rest.c',
 
         'util/timer.c',
         'util/sync.c',

@@ -6,7 +6,8 @@ here = os.path.dirname(os.path.abspath(__file__)); top = os.path.dirname(os.path
 src = f'{top}/build/src'; hw = f'{src}/interfaces'; out = f'{top}/build/hal'; gen = f'{out}/gen'
 ndk = glob.glob(f'{top}/build/ndk/*/toolchains/llvm/prebuilt/*')[0]
 aidl = glob.glob(f'{top}/build/sdk/bt/*/aidl')[0]
-root = f'{top}/build/system/root/data/system/lib64'
+system = os.environ.get('ANDROIDIOS_SYSTEM_ROOT', f'{top}/build/system/root/data')
+root = f'{system}/system/lib64'
 
 # Interface packages and the frozen versions that the image's libraries have.
 packages = {
@@ -52,9 +53,14 @@ if not os.path.exists(stamp) or open(stamp).read() != key:
                 if f.endswith('.aidl'): run(aidl, '--lang=ndk', '--min_sdk_version=35', f'-I{src}/{d}', '-h', f'{gen}/include', '-o', f'{gen}/local', os.path.join(r, f))
     open(stamp, 'w').write(key)
 
+for f in glob.glob(f'{here}/aidl/**/*.aidl', recursive=True):
+    version = 2 if '/hyper/' in f else 1
+    run(aidl, '--lang=ndk', '--structured', '--stability=vintf', '--min_sdk_version=35', f'--version={version}', '--hash=notfrozen',
+        f'-I{here}/aidl', *(f'-I{i}' for i in dirs.values()), '-h', f'{gen}/include', '-o', f'{gen}/local', f)
+
 # The maps that Android's BPF programs would have.
 with open(f'{gen}/include/bpf_maps.inc', 'w') as f:
-    for o in sorted(glob.glob(f'{top}/build/system/root/data/apex/com.android.tethering/etc/bpf/mainline/*.o')):
+    for o in sorted(glob.glob(f'{system}/apex/com.android.tethering/etc/bpf/mainline/*.o')):
         if o.endswith('test.o'): continue
         run(f'{ndk}/bin/llvm-objcopy', f'--dump-section=.android_maps={out}/maps', o, f'{out}/maps.o')
         d = open(f'{out}/maps', 'rb').read()

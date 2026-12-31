@@ -20,6 +20,7 @@ std::shared_ptr<T> serve(Args&&... args) {
 }
 
 void start_health();
+void start_radio();
 void start_apexservice();
 void start_graphics();
 void start_power();

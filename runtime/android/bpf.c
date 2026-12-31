@@ -6,13 +6,14 @@
 #include <sys/stat.h>
 #include "kernel/calls.h"
 #include "kernel/task.h"
+#include "kernel/memory.h"
 #include "fs/fd.h"
 #include "fs/inode.h"
 #include "android/bpf.h"
 #include "platform/platform.h"
 
 enum { MAP_CREATE, MAP_LOOKUP, MAP_UPDATE, MAP_DELETE, MAP_NEXT, PROG_LOAD, OBJ_PIN, OBJ_GET, PROG_ATTACH, PROG_DETACH, OBJ_INFO = 15, PROG_QUERY = 16, MAP_LOOKUP_DELETE = 21 };
-enum { HASH = 1, ARRAY = 2, PERCPU_HASH = 5, PERCPU_ARRAY = 6, LRU_HASH = 9, LRU_PERCPU_HASH = 10, LPM_TRIE = 11 };
+enum { HASH = 1, ARRAY = 2, PERCPU_HASH = 5, PERCPU_ARRAY = 6, LRU_HASH = 9, LRU_PERCPU_HASH = 10, LPM_TRIE = 11, RINGBUF = 27 };
 
 struct map {
     _Atomic unsigned refs;
@@ -27,7 +28,23 @@ static lock_t pins_lock = LOCK_INITIALIZER;
 
 static void map_put(struct map *m) { if (atomic_fetch_sub(&m->refs, 1) == 1) { free(m->entries); free(m); } }
 static int map_close(struct fd *fd) { map_put(fd->fs_data); return 0; }
-static const struct fd_ops map_ops = {.close = map_close};
+// Android 17 maps the consumer position and, separately, the producer
+// position followed by two views of the ring. No kernel programs produce
+// events here, so all three stay empty.
+static int map_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t pages, off_t offset, int prot, int UNUSED(flags)) {
+    const struct map *m = fd->fs_data;
+    if (m->type != RINGBUF) return _ENODEV;
+    if ((prot & P_EXEC) || (offset && (prot & P_WRITE))) return _EPERM;
+    const uint64_t unit = mem->page_size;
+    // The Samsung client maps the producer index and data independently.
+    if (offset < 0 || (uint64_t)offset > 2 * unit || offset % unit) return _EINVAL;
+    uint64_t limit = unit;
+    if (offset) limit += (2ull * m->max + unit - 1) / unit * unit;
+    if ((uint64_t) offset == 2 * unit) limit -= unit;
+    if (((uint64_t)pages << PAGE_BITS) > limit) return _EINVAL;
+    return pt_map_nothing(mem, start, pages, prot);
+}
+static const struct fd_ops map_ops = {.close = map_close, .mmap = map_mmap};
 static const struct fd_ops prog_ops = {0};
 
 static int map_fd(struct map *m) {
@@ -73,6 +90,7 @@ static int element(int cmd, const uint64_t *a) {
     if (!fd) return _EBADF;
     if (fd->ops != &map_ops) { fd_close(fd); return _EINVAL; }
     struct map *m = fd->fs_data;
+    if (m->type == RINGBUF) { fd_close(fd); return _EINVAL; }
     const size_t size = m->key + m->stored;
     char key[512], *value = malloc(m->stored + 1);
     int err = !value ? _ENOMEM : (cmd != MAP_NEXT || a[1]) && user_read(a[1], key, m->key) ? _EFAULT : 0;

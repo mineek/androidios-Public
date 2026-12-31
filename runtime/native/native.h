@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "native/pack_format.h"
 
 struct cpu_state;
@@ -44,11 +45,18 @@ static inline unsigned native_page_kind(uint64_t addr) {
 // Load DIR/native.idx and DIR/packN.dylib. Returns false, leaving the
 // interpreter in charge, if the host refuses to map signed code this way.
 bool native_init(const char *dir, const char *index);   // index NULL: DIR/native.idx
+#if TARGET_OS_OSX
+// Select before late_init for a sandboxed AppKit host.
+void native_use_memory_cache(void);
+void native_use_wide_allocator(void);
+#endif
 bool native_available(void);
 const char *native_status(void);
 
 // The pack entry for the contents of an open file, or NULL.
 const struct np_mod *native_find(struct fd *fd);
+// That of the image that is at this offset; *start is its own offset, 0 unless it is in an APK.
+const struct np_mod *native_find_at(struct fd *fd, off_t offset, off_t *start);
 // Map text and stubs of a module whose vaddr 0 is at base.
 int native_map_text(const struct np_mod *mod, uint64_t base);
 void native_claim_text(const struct np_mod *mod, uint64_t base);     // it is there already
@@ -73,6 +81,7 @@ void native_returned(struct cpu_state *cpu);
 struct native_calls;
 struct native_calls *native_calls_copy(void);
 void native_calls_adopt(struct native_calls *calls, struct cpu_state *cpu);
+bool native_calls_take(struct native_calls **calls);
 void native_calls_reset(void);
 void native_thread_init(void);
 void native_poke(struct task *task);

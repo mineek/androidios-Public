@@ -1,3 +1,7 @@
+#ifdef __APPLE__
+#include <os/clock.h>                      // before the kernel headers define noreturn
+#include <os/os_sync_wait_on_address.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include "kernel/task.h"
@@ -90,6 +94,28 @@ void notify(cond_t *cond) {
 }
 void notify_once(cond_t *cond) {
     pthread_cond_signal(&cond->cond);
+}
+
+#ifdef __APPLE__
+static void sleep_on(parker_t *p, uint64_t ns) {
+    if (ns) os_sync_wait_on_address_with_timeout(&p->state, PARK_ASLEEP, sizeof p->state, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+    else os_sync_wait_on_address(&p->state, PARK_ASLEEP, sizeof p->state, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+}
+void unpark_wake(parker_t *p) { os_sync_wake_by_address_any(&p->state, sizeof p->state, OS_SYNC_WAKE_BY_ADDRESS_NONE); }
+#else
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static void sleep_on(parker_t *p, uint64_t ns) {
+    struct timespec t = {ns / 1000000000, ns % 1000000000};
+    syscall(SYS_futex, &p->state, FUTEX_WAIT_PRIVATE, PARK_ASLEEP, ns ? &t : NULL, NULL, 0);
+}
+void unpark_wake(parker_t *p) { syscall(SYS_futex, &p->state, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+#endif
+void park(parker_t *p, uint64_t ns) {
+    uint32_t was = PARK_EMPTY;
+    if (atomic_compare_exchange_strong(&p->state, &was, PARK_ASLEEP)) sleep_on(p, ns);
+    atomic_exchange(&p->state, PARK_EMPTY);
 }
 
 __thread sigjmp_buf unwind_buf;

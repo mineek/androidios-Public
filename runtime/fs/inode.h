@@ -18,6 +18,7 @@ struct inode_data {
     cond_t posix_unlock;
 
     uint32_t socket_id;
+    _Atomic bool no_caps; // known to have no file capabilities: writes need not remove any
 
     lock_t lock;
 };

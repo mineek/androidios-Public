@@ -540,6 +540,8 @@ ssize_t realfs_readlink(struct mount *mount, const char *path, char *buf, size_t
 }
 
 int realfs_getpath(struct fd *fd, char *buf) {
+    // The root directory of almost every process: asked for by each path walk.
+    if (fd->at_mount_root) { memset(buf, 0, 2); return 0; }
     int err = platform_fd_get_path(fd->original ? fd->original - 1 : fd->real_fd, buf, MAX_PATH);
     if (err < 0)
         return err;
@@ -562,12 +564,14 @@ int realfs_getpath(struct fd *fd, char *buf) {
          * app restart before mountMinis re-registers the mounts). */
         if (strncmp(buf, fd->mount->source, source_len) == 0) {
             memmove(buf, buf + source_len, MAX_PATH - source_len);
+            if (buf[0] == '\0') fd->at_mount_root = true;
         } else if (strncmp(fd->mount->source, "/var/", 5) == 0 &&
                    strncmp(buf, "/private", 8) == 0 &&
                    strncmp(buf + 8, fd->mount->source, source_len) == 0) {
             /* F_GETPATH returns /private/var/... but mount->source is /var/...
              * Strip /private prefix + mount->source from buf. */
             memmove(buf, buf + 8 + source_len, MAX_PATH - 8 - source_len);
+            if (buf[0] == '\0') fd->at_mount_root = true;
         } else {
             /* Path is outside mount source (stale bind mount symlink resolved
              * by F_GETPATH). Return root as a safe fallback. */

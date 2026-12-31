@@ -295,15 +295,27 @@ static struct gfx_screen screen = {1080, 2340, 440, 16666667};
 static lock_t vsync_lock = LOCK_INITIALIZER;
 static cond_t vsync_cond = COND_INITIALIZER;
 static uint64_t vsync_when;
-static bool have_display;
+static _Atomic bool have_display;
 
-static void tick(uint64_t when) {
+static void tick(uint64_t when, bool display) {
     lock(&vsync_lock);
-    vsync_when = when;
-    notify(&vsync_cond);
+    // The fallback timer can wake after the first real display callback.
+    // Only the display may publish timestamps from that point on.
+    if (display) have_display = true;
+    if (display || !have_display) {
+        vsync_when = when;
+        notify(&vsync_cond);
+    }
     unlock(&vsync_lock);
 }
-void graphics_vsync(uint64_t when) { have_display = true; tick(when); }
+void graphics_vsync(uint64_t when) {
+    // While the device sleeps Android's clock goes on, but not the host's timers.
+    static int64_t slept;
+    const int64_t ahead = clock_gettime_nsec_np(CLOCK_MONOTONIC) - clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (slept && ahead - slept > 20000000) tasks_clock_jumped();
+    slept = ahead;
+    tick(when, true);
+}
 static void *timer(void *UNUSED(arg)) {
 #ifdef __APPLE__
     pthread_setname_np("vsync");
@@ -313,7 +325,7 @@ static void *timer(void *UNUSED(arg)) {
         next += screen.period;
         const int64_t left = next - now();
         if (left > 0) nanosleep(&(struct timespec) {left / 1000000000, left % 1000000000}, NULL); else next = now();
-        tick(next);
+        tick(next, false);
     }
     return NULL;
 }

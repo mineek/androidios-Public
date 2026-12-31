@@ -29,8 +29,14 @@ static void check_memory(void *context) {
     if (level && level != previous)
         printk("MEMORY: %llu MB left, %u threads, looking for adj >= %d\n", (unsigned long long) (left >> 20), threads, level);
     previous = level;
-    if (level) reclaim_background_app(left, threads);
-    int ms = left > (1536ull << 20) && threads < 600 ? 500 : level == ABOVE_PERCEPTIBLE_ADJ ? 50 : 100;
+    static unsigned cooldown;
+    const unsigned ms = pressure_check_ms(left, threads);
+    if (!level) cooldown = 0;
+    else if (!cooldown || left < (256ull << 20) || threads >= IOS_THREAD_PRESSURE - 16) {
+        reclaim_background_app(left, threads);
+        cooldown = level == ABOVE_PERCEPTIBLE_ADJ ? 50 : 100;
+    }
+    cooldown = cooldown > ms ? cooldown - ms : 0;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC),
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), context, check_memory);
 }
@@ -56,8 +62,10 @@ const char *boot_android(const struct boot_config *c) {
     if ((err = become_first_process()) < 0) return failed("Creating the first process", err);
 #if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
     task_thread_limit = IOS_GUEST_THREADS;
+#elif TARGET_OS_OSX
+    if ((err = android_mac_adb()) < 0) return failed("Configuring local ADB", err);
 #endif
-    if ((err = android_prepare(c->reduced_resolution)) < 0) return failed("Preparing the file system", err);
+    if ((err = android_prepare(c->reduced_resolution, c->refresh_hz, c->desktop_dpi)) < 0) return failed("Preparing the file system", err);
     static const struct lx_host host;
     lx_display_init(&host);
     sock_tmp_prefix = strdup(c->socket_prefix);

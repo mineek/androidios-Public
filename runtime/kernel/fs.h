@@ -158,6 +158,9 @@ struct fs_ops {
 
     struct fd *(*open)(struct mount *mount, const char *path, int flags, int mode); // required
     ssize_t (*readlink)(struct mount *mount, const char *path, char *buf, size_t bufsize);
+    // Optional: readlink and stat in one for a path walk, without the size and
+    // times. The length of the target of a symbolic link, 0 for anything else.
+    ssize_t (*walk)(struct mount *mount, const char *path, struct statbuf *stat, char *buf, size_t bufsize);
     // Optional semantic link target. NULL means an ordinary textual symlink.
     // A non-NULL result carries one retained reference or an ERR_PTR.
     struct fd *(*follow_link)(struct mount *mount, const char *path, bool for_stat);

@@ -108,7 +108,12 @@ static int __path_normalize(const char *at_path, const char *path, char *out,
                 }
             }
             int res = _EINVAL;
-            if (mount->fs->readlink)
+            struct statbuf stat = {};
+            bool known = false;
+            if (mount->fs->walk) {
+                res = mount->fs->walk(mount, possible_symlink, &stat, c, MAX_PATH - (c - out));
+                if (res == 0) { known = true; res = _EINVAL; }
+            } else if (mount->fs->readlink)
                 res = mount->fs->readlink(mount, possible_symlink, c, MAX_PATH - (c - out));
             if (res >= 0) {
                 mount_release(mount);
@@ -149,8 +154,7 @@ static int __path_normalize(const char *at_path, const char *path, char *out,
             // if there's a slash after this component, ensure that if it
             // exists, it's a directory and that we have execute perms on it
             if (*(p - 1) == '/') {
-                struct statbuf stat;
-                int err = mount->fs->stat(mount, possible_symlink, &stat);
+                int err = known ? 0 : mount->fs->stat(mount, possible_symlink, &stat);
                 if (err >= 0) {
                     if (!S_ISDIR(stat.mode)) err = _ENOTDIR;
                     else err = mount_access_check(mount, possible_symlink, &stat, AC_X);
@@ -171,8 +175,11 @@ static int __path_normalize(const char *at_path, const char *path, char *out,
         char *slash = strrchr(parent, '/');
         if (slash) *slash = '\0';
         struct mount *mount = find_mount_and_trim_path(parent);
-        struct statbuf stat;
-        int err = mount->fs->stat(mount, parent, &stat);
+        struct statbuf stat = {};
+        char link[1];
+        int err = 0;
+        if (!mount->fs->walk || mount->fs->walk(mount, parent, &stat, link, sizeof(link)) != 0)
+            err = mount->fs->stat(mount, parent, &stat);
         if (!err) {
             if (!S_ISDIR(stat.mode)) err = _ENOTDIR;
             else err = mount_access_check(mount, parent, &stat, AC_W | AC_X);

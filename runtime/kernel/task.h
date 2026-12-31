@@ -127,6 +127,15 @@ struct task {
     // restores the original first arg so the syscall re-executes — matching
     // Linux. Without it, JSC's SIGPWR-based GC safepoint handshake (which
     // registers SA_RESTART) livelocks on a futex that keeps returning EINTR.
+    // Without a host thread (kernel/rest.c), and what it waits for: an epoll, a
+    // futex, or work of a binder descriptor.
+    _Atomic int rest;
+    _Atomic bool rest_called;              // by who has it, maybe before it slept
+    struct fd *rest_fd;
+    struct futex_wait *rest_futex;
+    void *rest_binder;
+    uint64_t rest_until;                   // when that wait ends, CLOCK_MONOTONIC; 0: never
+    uint64_t rest_pc;                      // the wait to be made again is the one returning here
     unsigned syscall_restart_num;
     uint64_t syscall_restart_arg0;
     uint64_t syscall_restart_pc; // cpu.pc at syscall entry (== svc_addr+4); the
@@ -170,6 +179,9 @@ struct task {
     bool is_native_proxy;
     // Opt-in cooperative token, published/withdrawn under sighand->lock.
     struct native_cancel *native_cancel;
+
+    // Where futex waits sleep. Every signal that is not blocked unparks it.
+    parker_t parker;
 
     // current condition/lock, so it can be notified in case of a signal
     cond_t *waiting_cond;
@@ -242,6 +254,9 @@ bool task_may_inspect(struct task *task); // guest ptrace/proc access, not host 
 extern __thread struct task *current;
 
 void task_apply_priority(struct task *task);
+// Has everything that waits for a time look at the clock: the device has slept,
+// which Android's clock counts and the host's timeouts do not.
+void tasks_clock_jumped(void);
 
 static inline void task_set_mm(struct task *task, struct mm *mm) {
     task->mm = mm;
@@ -328,6 +343,12 @@ struct tgroup {
     lock_t lock;
 };
 
+// Lock-free, for after a park: deliver_signal sets the bits before it unparks.
+static inline bool task_interrupted(struct task *task) {
+    return (__atomic_load_n(&task->pending, __ATOMIC_ACQUIRE) & ~task->blocked) || __atomic_load_n(&task->group->doing_group_exit, __ATOMIC_ACQUIRE);
+}
+
+
 static inline bool task_is_leader(struct task *task) {
     return task->group->leader == task;
 }
@@ -360,6 +381,7 @@ struct task *pid_get_task_zombie(dword_t id); // don't return null if the task e
 void task_front(void);                     // for the calling process and its later threads
 // Count live guest pthreads, including those still starting or exiting.
 unsigned task_thread_count(void);
+bool task_resume_thread(struct task *task);
 extern unsigned task_thread_limit;
 // pthread_create returns positive error codes; every caller must handle failure.
 int task_start(struct task *task) __attribute__((warn_unused_result));

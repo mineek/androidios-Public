@@ -39,6 +39,7 @@ int main() {
     start_netd();
     start_audio();
     start_health();
+    start_radio();
     start_storaged();
     ABinderProcess_joinThreadPool();
     return 1;

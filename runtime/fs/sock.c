@@ -86,13 +86,18 @@ static ssize_t unix_plain_recv(struct fd *, void *, size_t, int, void *, socklen
 static ssize_t unix_stream_send_fitting(struct fd *, struct msghdr *, int, bool);
 static bool unix_send_may_block(struct fd *, int);
 
+// Samsung vold subscribes to a vendor filesystem event channel. As in
+// Runner, there is no event source on this host. Keep it separate from
+// route queries and device hotplug notifications.
+#define NETLINK_SAMSUNG_FS_ 28
 static bool fd_is_netlink_stub(struct fd *fd) {
-    return fd != NULL && fd->ops == &socket_fdops && fd->socket.domain == AF_NETLINK_ && fd->socket.protocol == NETLINK_ROUTE_;
+    return fd != NULL && fd->ops == &socket_fdops && fd->socket.domain == AF_NETLINK_ &&
+        (fd->socket.protocol == NETLINK_ROUTE_ || fd->socket.protocol == NETLINK_SAMSUNG_FS_);
 }
-static bool netlink_port_used(uint32_t port, struct fd *except) {
+static bool netlink_port_used(uint32_t port, struct fd *except, int protocol) {
     struct fd *fd;
     list_for_each_entry(&netlink_sockets, fd, socket.netlink_link)
-        if (fd != except && fd->socket.netlink_port == port) return true;
+        if (fd != except && fd->socket.protocol == protocol && fd->socket.netlink_port == port) return true;
     return false;
 }
 static int netlink_name(struct fd *fd, addr_t addr, uint32_t capacity) {
@@ -112,7 +117,7 @@ static int netlink_bind(struct fd *fd, addr_t addr, uint32_t size) {
     int error = 0;
     if (fd->socket.netlink_bound && nl.pid && nl.pid != fd->socket.netlink_port)
         error = _EINVAL;
-    else if (nl.pid && netlink_port_used(nl.pid, fd)) error = _EADDRINUSE;
+    else if (nl.pid && netlink_port_used(nl.pid, fd, fd->socket.protocol)) error = _EADDRINUSE;
     else {
         if (nl.pid) fd->socket.netlink_port = nl.pid;
         fd->socket.netlink_bound = true;
@@ -132,6 +137,7 @@ static int netlink_destination(addr_t addr, uint32_t size) {
 }
 static int netlink_stub_reply(struct fd *fd, const void *req, size_t size) {
     if (size > NETLINK_BUFFER_SIZE) return _EMSGSIZE;
+    if (fd->socket.protocol == NETLINK_SAMSUNG_FS_) return size;
     char *reply = malloc(NETLINK_SNAPSHOT_SIZE);
     if (!reply) return _ENOMEM;
     lock(&netlink_lock);
@@ -290,7 +296,7 @@ static int netlink_recvfrom(struct fd *sock, addr_t buf_addr, size_t size, int f
     return flags & MSG_TRUNC_ ? n : (int) copied;
 }
 static fd_t netlink_stub_socket(dword_t type, dword_t protocol) {
-    if (protocol != NETLINK_ROUTE_) return _EPROTONOSUPPORT;
+    if (protocol != NETLINK_ROUTE_ && protocol != NETLINK_SAMSUNG_FS_) return _EPROTONOSUPPORT;
     if ((type & SOCKET_TYPE_MASK) != SOCK_RAW_ && (type & SOCKET_TYPE_MASK) != SOCK_DGRAM_)
         return _ESOCKTNOSUPPORT;
     if (type & ~(SOCKET_TYPE_MASK | SOCK_NONBLOCK_ | SOCK_CLOEXEC_)) return _EINVAL;
@@ -309,7 +315,7 @@ static fd_t netlink_stub_socket(dword_t type, dword_t protocol) {
     fd->socket.protocol = protocol;
     fd->socket.netlink_peer_fd = sv[1];
     lock(&netlink_lock);
-    do { netlink_next_port++; } while (!netlink_next_port || netlink_port_used(netlink_next_port, NULL));
+    do { netlink_next_port++; } while (!netlink_next_port || netlink_port_used(netlink_next_port, NULL, protocol));
     fd->socket.netlink_port = netlink_next_port;
     list_add(&netlink_sockets, &fd->socket.netlink_link);
     unlock(&netlink_lock);
@@ -409,7 +415,7 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
     // Guest device-event IPC is independent of the optional host-route view.
     if (domain == AF_NETLINK_ && protocol == NETLINK_KOBJECT_UEVENT_)
         return uevent_create(type);
-    if (domain == AF_NETLINK_ && ish_netlink_stub_enabled())
+    if (domain == AF_NETLINK_ && (protocol == NETLINK_SAMSUNG_FS_ || ish_netlink_stub_enabled()))
         return netlink_stub_socket(type, protocol);
     if (domain == 15) {                    // AF_KEY: Android closes one to wait for BPF's readers
         int sock = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -846,6 +852,9 @@ int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
     struct fd *sock __attribute__((cleanup(sock_release_scoped))) = sock_getfd_retain(sock_fd, &lookup_error);
     if (sock == NULL) return lookup_error;
     if (uevent_socket(sock)) return uevent_connect(sock, sockaddr_addr, sockaddr_len);
+    // NetlinkMonitor connects to the kernel after binding its multicast
+    // groups. That is already the implicit destination for our guest stub.
+    if (fd_is_netlink_stub(sock)) return netlink_destination(sockaddr_addr, sockaddr_len);
     // connect(AF_UNSPEC) dissolves a datagram socket's association and
     // returns 0 on Linux. glibc's getaddrinfo relies on it when sorting
     // candidate addresses (RFC 6724): it connects a UDP socket to each

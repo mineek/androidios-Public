@@ -169,6 +169,7 @@ struct fd {
     int real_fd; // seeks on this fd require the lock TODO think about making a special lock just for that
     int original;           // if real_fd is a converted copy (late_library), the descriptor of the file itself, plus 1
     bool file_caps_storage; // fakefs-owned inode, never an external bind import
+    _Atomic bool at_mount_root; // its path is the mount's and cannot change
     DIR *dir;
     struct inode_data *inode;
     ino_t fake_inode;
